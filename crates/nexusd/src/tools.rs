@@ -193,7 +193,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "trace_call_path",
-            "description": "BFS over the CALLS graph to find callers/callees of a function. Resolution is name-based, not import-aware - see README.md for per-language call-graph quality and resolution caveats. Each returned node carries `provenance`/`resolution`/`confidence` fields: `tree-sitter`/`name-match`/`heuristic` for a plain name-based CALLS edge, or `lsp`/`semantic-symbol`/`exact` where LSP enrichment (rust-analyzer) verified the reference. Response is capped; check `total_nodes` vs `shown` for truncation.",
+            "description": "BFS over the CALLS graph to find callers/callees of a function. Resolution is name-based, not import-aware - see README.md for per-language call-graph quality and resolution caveats. Each returned node carries `provenance`/`resolution`/`confidence` fields: `tree-sitter`/`name-match`/`heuristic` for a plain name-based CALLS edge, or `lsp`/`semantic-symbol`/`exact` where LSP enrichment (rust-analyzer) verified the reference. Response is capped: check `truncated`/`limit_clamped`. `coverage.semantic_coverage: degraded` means syntactic-only languages were touched, so an empty result is \"none found within supported coverage\", not \"no callers\". `<file scope>` = calls outside any function.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
