@@ -178,7 +178,9 @@ fn run_enrichment(
         if !node.file_path.ends_with(".rs") {
             continue;
         }
-        if node.kind == NodeKind::Function {
+        // The synthetic `<file scope>` caller (issue #140) has no definition
+        // line to query and a 0 start line that must never be decremented.
+        if node.kind == NodeKind::Function && node.name != crate::graph::FILE_SCOPE_NAME {
             functions.push(node);
         }
         ranges_by_file

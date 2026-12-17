@@ -1,4 +1,4 @@
-use crate::graph::{EdgeKind, GraphStore, NodeKind};
+use crate::graph::{EdgeKind, GraphStore, NodeKind, FILE_SCOPE_NAME};
 use crate::language::{self, Language};
 use crate::vault::normalized_path_key;
 use anyhow::{bail, Result};
@@ -58,6 +58,12 @@ pub struct IndexStats {
     pub config_files_skipped: usize,
     pub nodes: i64,
     pub edges: i64,
+    /// Parsed files per language name (`markdown` included), issue #141.
+    pub files_by_language: std::collections::BTreeMap<String, usize>,
+    /// Files the walk saw but did not index, as `(extension, reason, count)`
+    /// sorted by count descending. `reason` is `unsupported` (no parser) or
+    /// `config_index_disabled` (YAML/JSON while `[config_index]` is off).
+    pub skipped_by_extension: Vec<(String, String, usize)>,
     /// `None` for an ordinary reindex - LSP enrichment (issue #10) only
     /// ever runs on an explicit `deep` request, never the default path, so
     /// most reindexes never touch this. `Some` (even a `ran: false` one)
@@ -320,6 +326,8 @@ fn index_directory_inner(
     let mut config_files_skipped = 0;
     let mut global_fn_registry: HashMap<String, Vec<i64>> = HashMap::new();
     let mut pending_calls: Vec<PendingCall> = Vec::new();
+    let mut files_by_language: std::collections::BTreeMap<String, usize> = Default::default();
+    let mut skipped: HashMap<(String, &'static str), usize> = HashMap::new();
     // `(alias, original_name)` pairs collected from every file's `pub use
     // ... as alias;` re-exports (see `extract_reexport_aliases` / issue
     // #67) - merged into `global_fn_registry` below only once every file's
@@ -356,10 +364,8 @@ fn index_directory_inner(
                 config_files_unsupported,
                 config_files_excluded,
                 config_files_skipped,
-                nodes: 0,
-                edges: 0,
-                lsp_enrichment: None,
                 superseded: true,
+                ..Default::default()
             });
         }
 
@@ -377,6 +383,9 @@ fn index_directory_inner(
             continue;
         }
 
+        let file_language = Language::from_path(path)
+            .map(|l| l.name())
+            .or_else(|| is_markdown(path).then_some("markdown"));
         let result = if let Some(language) = Language::from_path(path) {
             let tags_config = match tags_configs.entry(language) {
                 std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
@@ -390,7 +399,7 @@ fn index_directory_inner(
                     }
                 }
             };
-            index_file(path, tags_config, &mut tags_context, root, store)
+            index_file(path, language, tags_config, &mut tags_context, root, store)
         } else if is_config_candidate {
             match index_config_file(path, root, store, config) {
                 Ok((result, status)) => {
@@ -406,6 +415,17 @@ fn index_directory_inner(
         } else if is_markdown(path) {
             index_markdown_file(path, root, store, vault_index_enabled)
         } else {
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.to_ascii_lowercase())
+                .unwrap_or_else(|| "<none>".to_string());
+            let reason = if is_config_extension(path) {
+                "config_index_disabled"
+            } else {
+                "unsupported"
+            };
+            *skipped.entry((ext, reason)).or_default() += 1;
             continue;
         };
 
@@ -449,6 +469,9 @@ fn index_directory_inner(
                 tracing::warn!(file = %path.display(), error = %err, "failed to index file, skipping");
                 continue;
             }
+        }
+        if let Some(name) = file_language {
+            *files_by_language.entry(name.to_string()).or_default() += 1;
         }
         files_indexed += 1;
     }
@@ -515,8 +538,22 @@ fn index_directory_inner(
 
     resolve_vault_links(store, &pending_vault_links)?;
 
+    let mut skipped_by_extension: Vec<(String, String, usize)> = skipped
+        .into_iter()
+        .map(|((ext, reason), n)| (ext, reason.to_string(), n))
+        .collect();
+    skipped_by_extension.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+    for (name, n) in &files_by_language {
+        store.record_coverage("language", name, *n as i64, "")?;
+    }
+    for (ext, reason, n) in &skipped_by_extension {
+        store.record_coverage("skipped_extension", ext, *n as i64, reason)?;
+    }
+
     let (nodes, edges) = store.stats()?;
     Ok(IndexStats {
+        files_by_language,
+        skipped_by_extension,
         files_indexed,
         config_files_indexed,
         config_files_partial,
@@ -769,6 +806,7 @@ fn extract_reexport_aliases(text: &str) -> Vec<(String, String)> {
 
 fn index_file(
     path: &Path,
+    language: Language,
     config: &TagsConfiguration,
     tags_context: &mut TagsContext,
     root: &Path,
@@ -858,14 +896,51 @@ fn index_file(
             "line far exceeds source-code norms (likely minified/bundled) - skipping call-site resolution for this file"
         );
     } else {
+        // Issue #140. Grammars whose function tags cover the whole body get
+        // innermost-containment attribution; a call outside every function
+        // (C# top-level statements, Python `__main__` blocks, JS module code,
+        // initializers) goes to one synthetic per-file `<file scope>` caller
+        // instead of being dropped or credited to whichever function happened
+        // to precede it. C/C++ tag only the declarator, so they keep the
+        // nearest-preceding-start rule described above.
+        let mut file_scope_id: Option<i64> = None;
         for (callee_name, call_range) in extracted.calls {
-            let call_line = call_range.start_point.row;
-            let caller = fn_nodes_by_start
-                .iter()
-                .rfind(|(_, r, _)| r.start_point.row <= call_line);
+            let caller_id = if language.function_tags_cover_body() {
+                let innermost = fn_nodes
+                    .iter()
+                    .filter(|(_, r, _)| {
+                        r.start_byte <= call_range.start_byte && call_range.end_byte <= r.end_byte
+                    })
+                    .max_by_key(|(_, r, _)| r.start_byte);
+                match innermost {
+                    Some((_, _, id)) => Some(*id),
+                    None => Some(match file_scope_id {
+                        Some(id) => id,
+                        None => {
+                            let id = store.insert_node(
+                                NodeKind::Function,
+                                FILE_SCOPE_NAME,
+                                &format!("{rel_path}::{FILE_SCOPE_NAME}"),
+                                &rel_path,
+                                0,
+                                0,
+                            )?;
+                            store.insert_edge(file_id, id, EdgeKind::Defines)?;
+                            file_scope_id = Some(id);
+                            id
+                        }
+                    }),
+                }
+            } else {
+                let call_line = call_range.start_point.row;
+                fn_nodes_by_start
+                    .iter()
+                    .rfind(|(_, r, _)| r.start_point.row <= call_line)
+                    .map(|(_, _, id)| *id)
+            };
 
-            if let Some((_, _, caller_id)) = caller {
-                pending_calls.push((*caller_id, callee_name));
+            if let Some(caller_id) = caller_id {
+                pending_calls.push((caller_id, callee_name));
             }
         }
     }
@@ -2945,5 +3020,138 @@ mod config_index_tests {
             );
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+/// Issue #140: calls outside every function were dropped (C# top-level
+/// statements, module-level code) or credited to the preceding function.
+#[cfg(test)]
+mod file_scope_attribution_tests {
+    use super::index_directory;
+    use crate::graph::{Direction, GraphStore, FILE_SCOPE_NAME};
+    use std::fs;
+
+    fn temp_project(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "nexus_index_file_scope_test_{name}_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn inbound(store: &GraphStore, name: &str) -> Vec<(String, String)> {
+        let mut v: Vec<_> = store
+            .trace_calls(name, Direction::Inbound, 1)
+            .unwrap()
+            .into_iter()
+            .map(|t| (t.node.name, t.node.file_path))
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn csharp_top_level_fluent_extension_call_is_attributed_to_file_scope() {
+        let dir = temp_project("csharp");
+        fs::write(
+            dir.join("HostSetup.cs"),
+            "public static class HostSetup\n{\n    public static WebApplicationBuilder ConfigureSignals(\n        this WebApplicationBuilder builder) => builder;\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("Program.cs"),
+            "var app = WebApplication.CreateBuilder(args)\n    .ConfigureSignals()\n    .Build();\napp.Run();\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("Helper.cs"),
+            "public class TestHelper\n{\n    public static void Make()\n    {\n        var b = WebApplication.CreateBuilder().ConfigureSignals();\n    }\n}\n",
+        )
+        .unwrap();
+        let store = GraphStore::open(&dir.join("graph.db")).unwrap();
+        index_directory(&dir, &store).unwrap();
+
+        assert_eq!(
+            inbound(&store, "ConfigureSignals"),
+            vec![
+                (FILE_SCOPE_NAME.to_string(), "Program.cs".to_string()),
+                ("Make".to_string(), "Helper.cs".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn call_after_a_function_is_not_credited_to_that_function() {
+        let dir = temp_project("python");
+        fs::write(
+            dir.join("app.py"),
+            "def helper():\n    return 1\n\ndef main():\n    return 2\n\nif __name__ == \"__main__\":\n    main()\n",
+        )
+        .unwrap();
+        let store = GraphStore::open(&dir.join("graph.db")).unwrap();
+        index_directory(&dir, &store).unwrap();
+
+        // Previously credited to `main` itself (nearest preceding start) and
+        // then discarded as a self-call, leaving `main` with no caller.
+        assert_eq!(
+            inbound(&store, "main"),
+            vec![(FILE_SCOPE_NAME.to_string(), "app.py".to_string())]
+        );
+        let dead: Vec<String> = store
+            .dead_functions(None)
+            .unwrap()
+            .into_iter()
+            .map(|f| f.name)
+            .collect();
+        assert_eq!(
+            dead,
+            vec!["helper".to_string()],
+            "file scope is never dead code"
+        );
+    }
+
+    #[test]
+    fn nested_call_goes_to_innermost_function() {
+        let dir = temp_project("nested");
+        fs::write(
+            dir.join("a.js"),
+            "function outer() {\n  function inner() {\n    target();\n  }\n  inner();\n}\nfunction target() {}\n",
+        )
+        .unwrap();
+        let store = GraphStore::open(&dir.join("graph.db")).unwrap();
+        index_directory(&dir, &store).unwrap();
+        assert_eq!(
+            inbound(&store, "target"),
+            vec![("inner".to_string(), "a.js".to_string())]
+        );
+    }
+
+    /// Issue #141: unsupported files are counted, not silently absent.
+    #[test]
+    fn coverage_records_languages_and_skipped_extensions() {
+        let dir = temp_project("coverage");
+        fs::write(dir.join("a.cs"), "class A { void M() {} }\n").unwrap();
+        fs::write(dir.join("notes.md"), "# Notes\n").unwrap();
+        fs::write(dir.join("logo.png"), [0u8, 1, 2]).unwrap();
+        fs::write(dir.join("other.png"), [0u8]).unwrap();
+        let store = GraphStore::open(&dir.with_extension("graph.db")).unwrap();
+        let stats = index_directory(&dir, &store).unwrap();
+
+        assert_eq!(stats.files_by_language.get("csharp"), Some(&1));
+        assert_eq!(stats.files_by_language.get("markdown"), Some(&1));
+        assert_eq!(
+            stats.skipped_by_extension,
+            vec![("png".to_string(), "unsupported".to_string(), 2)]
+        );
+        let langs: Vec<String> = store
+            .coverage("language")
+            .unwrap()
+            .into_iter()
+            .map(|r| r.0)
+            .collect();
+        assert_eq!(langs, vec!["csharp".to_string(), "markdown".to_string()]);
+        assert_eq!(store.coverage("skipped_extension").unwrap().len(), 1);
     }
 }

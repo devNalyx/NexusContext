@@ -129,6 +129,61 @@ impl Language {
         }
     }
 
+    /// Inverse of [`Language::name`].
+    pub fn from_name(name: &str) -> Option<Self> {
+        [
+            Language::Rust,
+            Language::Python,
+            Language::JavaScript,
+            Language::TypeScript,
+            Language::Tsx,
+            Language::Go,
+            Language::Java,
+            Language::C,
+            Language::Cpp,
+            Language::CSharp,
+            Language::Ruby,
+            Language::Php,
+        ]
+        .into_iter()
+        .find(|l| l.name() == name)
+    }
+
+    /// Stable lowercase name used in coverage reports (issue #141).
+    pub fn name(&self) -> &'static str {
+        match self {
+            Language::Rust => "rust",
+            Language::Python => "python",
+            Language::JavaScript => "javascript",
+            Language::TypeScript => "typescript",
+            Language::Tsx => "tsx",
+            Language::Go => "go",
+            Language::Java => "java",
+            Language::C => "c",
+            Language::Cpp => "cpp",
+            Language::CSharp => "csharp",
+            Language::Ruby => "ruby",
+            Language::Php => "php",
+        }
+    }
+
+    /// The only semantic (resolved-symbol) provider this build can use for
+    /// the language, if any. Rust's is opt-in via `[lsp] enabled`; every
+    /// other language is syntactic, name-matched extraction only.
+    pub fn semantic_provider(&self) -> Option<&'static str> {
+        match self {
+            Language::Rust => Some("rust-analyzer"),
+            _ => None,
+        }
+    }
+
+    /// True when this grammar's function/method tag range spans the whole
+    /// body, so a call site can be attributed by containment (issue #140).
+    /// C/C++ tag only the `function_declarator`, which ends before the body.
+    pub fn function_tags_cover_body(&self) -> bool {
+        !matches!(self, Language::C | Language::Cpp)
+    }
+
     pub fn build_tags_config(&self) -> Result<TagsConfiguration> {
         TagsConfiguration::new(self.ts_language(), &self.tags_query(), "")
             .map_err(|err| anyhow!("failed to build tags config for {self:?}: {err}"))
