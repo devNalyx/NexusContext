@@ -9,7 +9,7 @@
 | `~/.local/share/nexuscontext/<project-hash>/graph.db` | One SQLite database per indexed project. |
 | `~/.local/share/nexuscontext/projects.json` | The project registry — see below. |
 | `~/.local/share/nexuscontext/usage_stats.json` | Lifetime aggregate call/latency/output-size counters, see below. |
-| `~/.local/share/nexuscontext/nexusd.log` | `serve`-mode daemon log (file-backed, not stderr — the GUI's Logs tab tails this directly). |
+| `~/.local/share/nexuscontext/nexusd.log` | `serve`-mode daemon log (file-backed, not stderr — the panels' `logs` tab reads a bounded tail via `logs.tail`). |
 | `$XDG_RUNTIME_DIR/nexuscontext/nexuscontext.sock` | The control API Unix socket. |
 | `<repo>/.nexuscontext/index.db.zst` | An optional, explicitly-exported shareable index snapshot (see below) — never written unless `nexus export` is run. |
 | `<repo>/.nexuscontext/vault/` | An optional, explicitly-exported Obsidian-compatible browsable vault of the *code* (one note per function/type/section, with source + call graph) — a different thing from this documentation vault. Generated via `nexus export --format obsidian`. |
@@ -99,10 +99,10 @@ unparseable.
 
 Lifetime aggregate counters only — call count, error count, total/max
 latency, total output bytes — per MCP tool and per control-API method, in
-two separate buckets so agent-driven usage and GUI-driven usage aren't
+two separate buckets so agent-driven usage and panel-driven usage aren't
 conflated. Not a per-call event log or an audit trail; this is an
 insight-gathering pass, not billing-adjacent. Surfaced via the control
-API's `stats.get` and the GUI's Usage tab.
+API's `stats.get` and the panels' `stats` tab.
 
 ## Sharing an index without re-indexing
 

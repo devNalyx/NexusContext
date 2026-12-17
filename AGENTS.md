@@ -16,7 +16,6 @@ daemon.
 - `crates/nexus-index/` - parsing, graph, ingest, queries, export.
 - `crates/nexusd/` - daemon, MCP server, control socket, watcher, tool dispatch.
 - `crates/nexus-cli/` - `nexus` CLI.
-- `crates/nexus-gui/` - GTK4/libadwaita desktop app (Linux-first).
 - `crates/nexus-memory/` - curated facts, admission gate, injection, ledger.
 - `crates/myelin-*` - absorbed procedural memory (skills/observations/staging).
 - `integrations/opencode-nexuscontext/` - OpenCode V2 plugin; has its own `npm test`.

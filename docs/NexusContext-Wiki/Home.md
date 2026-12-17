@@ -44,8 +44,9 @@ for the handful of decisions worth defending later.
 - [[Security-Model]] — what's opt-in, what's blocked by default, and what
   a review pass found and fixed.
 - [[CLI-Reference]] — `nexus` subcommands.
-- [[GUI-and-Extension]] — OpenCode TUI/Desktop panels (primary), plus the
-  deprecated GTK4 Manager app and GNOME Shell indicator.
+- [[Harness-Integration]] — MCP, the OpenCode plugin's context injection and
+  TUI/Desktop panels; migration notes for the removed GTK app and GNOME
+  extension.
 - [[Known-Limitations]] — stated plainly, not smoothed over.
 - [[ADRs/README|ADRs]] — the architectural decisions that shaped the above,
   why each was made, and what it commits future work to.

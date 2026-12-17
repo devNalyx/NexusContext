@@ -88,11 +88,12 @@ check-then-use window, a materially higher bar than the ordinary
 prompt-injection/confused-deputy threat model the rest of the security
 posture targets. See [[Security-Model]] and [[ADRs/README|ADR 0015]].
 
-## Legacy GNOME extension version churn
+## No standalone UI
 
-Shell extensions frequently break across major GNOME releases. The GNOME
-indicator and GTK4 manager are deprecated/maintenance-only, kept thin
-specifically to stay cheap to fix — see [[GUI-and-Extension]].
+There is no desktop app: interactive views exist only inside the harness
+(OpenCode TUI/Desktop panels). The GTK app and GNOME extension were removed in
+v0.1.33; the panels' call-graph tab shows DOT text, not a rendered image. See
+[[Harness-Integration]].
 
 ## Platform scope
 
@@ -101,12 +102,11 @@ macOS on Apple Silicon (arm64) - a native macOS x86_64 build was attempted
 but dropped when GitHub's own runner class for it never assigned a
 runner (a real capacity constraint, not a workflow bug); Intel Mac users
 run the arm64 build under Rosetta 2 instead.
-Linux has full parity (daemon `mcp` + `serve`, CLI, legacy GTK GUI). macOS
-gets CLI + full daemon (`serve`/the control API works too — Unix domain
-sockets are native there) but no legacy GTK GUI (`nexus-gui` is
-Linux/GNOME-first, not portable). OpenCode panels follow `serve` where
-OpenCode runs. Windows gets `nexus` CLI + `nexusd mcp` only — `serve` (the
-control API behind the panels, background watcher, legacy GUI target) isn't
+Linux and macOS both get the CLI and the full daemon (`mcp` + `serve`; the
+control API uses Unix domain sockets, native on both), so the OpenCode panels
+work wherever OpenCode runs on them. Linux additionally ships `.deb`/`.rpm`
+packages and a systemd user unit. Windows gets `nexus` CLI + `nexusd mcp` only — `serve` (the
+control API behind the panels, background watcher) isn't
 supported there yet, since it's
 built entirely on Unix domain sockets with no cross-platform abstraction
 (`crates/nexusd/src/control.rs`) — see [issue #16](https://github.com/devNalyx/NexusContext/issues/16)

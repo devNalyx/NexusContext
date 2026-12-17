@@ -36,8 +36,7 @@ sharing a transport across purposes.
   `config.*`, `projects.*`, `search.adhoc`, `viz.call_graph`, `stats.get`).
   This is what the OpenCode plug's TUI/Desktop panels talk to through one
   typed RPC contract — never MCP, never stdio, and no view opens the socket
-  itself. The legacy GTK4 Manager app and GNOME Shell indicator also use it,
-  but are deprecated. **Linux and macOS only** — the control API is
+  itself. **Linux and macOS only** — the control API is
   Unix-domain-socket-only with no cross-platform abstraction, so `mod
   control` (and `mod watcher` alongside it, since the background watcher is
   a `serve`-only concern) are compiled out entirely on Windows; running
@@ -69,13 +68,11 @@ versa.
   `deep` reindex, adding `CallsResolved` edges alongside the static
   `Calls` ones. Off by default; see [[Storage-and-Data-Model]].
 - **Control API** — the `serve`-mode Unix socket described above. Linux/macOS only.
-- **OpenCode panels (primary)** — typed RPC over the control API: `/nexus` TUI
-  session panel and an experimental OpenCode Desktop panel. See
-  [[GUI-and-Extension]].
-- **Legacy GTK4 Manager app** — deprecated, maintenance-only, Linux/GNOME-only.
-  See [[GUI-and-Extension]].
-- **Legacy GNOME Shell extension** — thin top-bar status indicator, GJS. Also in
-  [[GUI-and-Extension]].
+- **Harness plugin + OpenCode panels** — context injection and the session
+  ledger, plus typed RPC over the control API for the `/nexus` TUI session
+  panel and an experimental OpenCode Desktop panel. The only interactive
+  surface; the GTK app and GNOME extension were removed in v0.1.33. See
+  [[Harness-Integration]].
 
 ## Design principle: the agent is the intelligence, NexusContext is the memory
 
@@ -88,4 +85,4 @@ far less noise.
 ## Related
 
 [[MCP-Tools]] · [[Indexing-Pipeline]] · [[Storage-and-Data-Model]] ·
-[[Watcher-and-Freshness]] · [[GUI-and-Extension]] · [[Configuration]]
+[[Watcher-and-Freshness]] · [[Harness-Integration]] · [[Configuration]]

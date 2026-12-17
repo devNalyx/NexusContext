@@ -175,12 +175,12 @@ See [[MCP-Tools]] and ADR 0022.
 
 ## Editing without hand-editing the file
 
-The control API's `config.get`/`config.set` back the GUI's config-reading
-views. There is no editable field routed through `config.set` today - it's
-a reachable no-op round trip, kept as the place future GUI-editable
-settings (e.g. `allowed_roots`) would hang off of.
+The control API's `config.get`/`config.set` are available to the panels.
+There is no editable field routed through `config.set` today - it's a
+reachable no-op round trip, kept as the place future panel-editable settings
+(e.g. `allowed_roots`) would hang off of.
 
 ## Related
 
 [[Security-Model]] · [[Watcher-and-Freshness]] · [[MCP-Tools]] ·
-[[GUI-and-Extension]]
+[[Harness-Integration]]

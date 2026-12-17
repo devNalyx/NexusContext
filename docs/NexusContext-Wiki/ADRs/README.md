@@ -73,6 +73,7 @@ history stays legible.
 | [0021](0021-vault-metadata-in-existing-sqlite-graph.md) | Store a narrow vault metadata subset in the existing SQLite graph | Accepted |
 | [0022](0022-user-level-secondbrain-adapter-and-explicit-fan-out.md) | Ship a user-level secondbrain skill with explicit source fan-out | Accepted |
 | [0023](0023-coverage-envelope-file-scope-and-declared-dotnet-vault-edges.md) | Report coverage explicitly; add file-scope callers and declared .NET/Canvas edges without evaluation | Accepted |
+| [0024](0024-remove-standalone-gui-integrate-through-the-harness.md) | Remove the standalone GUI; integrate only through the agent harness | Accepted |
 
 ## Related
 

@@ -18,8 +18,8 @@ Prereqs:
 
 - Rust stable toolchain (`cargo`, `rustfmt`, `clippy`)
 - Node.js for `integrations/opencode-nexuscontext` tests
-- Linux GUI builds also need GTK4/libadwaita dev headers (see
-  [`INSTALL.md`](INSTALL.md))
+- A C toolchain (`build-essential` on Debian/Ubuntu): the tree-sitter grammar
+  crates compile C sources at build time
 
 Build:
 
@@ -38,7 +38,7 @@ cargo test --workspace --locked
 cd integrations/opencode-nexuscontext && npm test
 ```
 
-CI also runs Linux/macOS/Windows test jobs; Windows excludes `nexus-gui`.
+CI also runs Linux/macOS/Windows test jobs over the whole workspace.
 
 ## Code and docs expectations
 
