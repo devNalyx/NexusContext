@@ -1,6 +1,6 @@
 # NexusContext
 
-**Objective:** A self-hosted, lightweight binary daemon that provides a standardized MCP interface for local codebase indexing and structural code intelligence (knowledge graph, optionally enriched with LSP-resolved symbols) — with agent-harness integrations (OpenCode) as the primary interactive surface. The legacy Linux/GNOME desktop GUI is maintenance-only and deprecated.
+**Objective:** A self-hosted, lightweight binary daemon that provides a standardized MCP interface for local codebase indexing and structural code intelligence (knowledge graph, optionally enriched with LSP-resolved symbols) — delivered through the agent harness itself (MCP tools plus the OpenCode plugin's context injection and panels); there is no separate desktop app.
 
 > **Note on the sections below:** Sections 1-3 and 5-6 describe the *current* system and are kept up to date. The old phase-by-phase build log is preserved as a frozen historical record in [`docs/Phase-History.md`](docs/Phase-History.md) - it intentionally keeps historical claims (old tool counts, removed subsystems) as they were at the time. For current behavior, use the wiki and the current README sections, not the archive.
 >
@@ -28,15 +28,15 @@
    rust-analyzer ────┤  Optional LSP Enrichment       │
    (opt-in, `--deep`)│   - Rust only today            │
                      │                              │
-   GUI / extension ──┤  Control API (Unix socket)    │
+   OpenCode panels ──┤  Control API (Unix socket)    │
                      └─────────────────────────────┘
 ```
 
 Two transports, two purposes:
 - **Stdio JSON-RPC** — reserved for MCP clients (IDE extensions, CLI agents). This is the actual MCP spec transport and shouldn't be shared with anything else.
-- **Local Unix domain socket** — a separate control/status API for the GUI and GNOME extension (indexing progress, watched paths, config, ad-hoc search). Keeps the GUI decoupled from whatever MCP client happens to be attached to stdio at the time.
+- **Local Unix domain socket** — a separate control/status API for the OpenCode plugin panels (indexing progress, watched paths, config, ad-hoc search). Keeps the panels decoupled from whatever MCP client happens to be attached to stdio at the time.
 
-The daemon runs as a `systemd --user` service on Linux (Windows ships the MCP server + CLI tier only, no GUI/systemd unit), independent of any GUI. The GUI is a client, not a requirement — the tool must be fully usable headless.
+The daemon runs as a `systemd --user` service on Linux (Windows ships the MCP server + CLI tier only, no `serve`/systemd unit). NexusContext has no standalone UI: it reaches people through the agent harness — MCP tools, the harness plugin's context injection and its panels. The panels are clients, not a requirement; everything works headless.
 
 ## 2. Component Breakdown
 
@@ -76,25 +76,17 @@ The daemon runs as a `systemd --user` service on Linux (Windows ships the MCP se
   - `query_planner`: a specific file goes straight to `get_file_context`, a single identifier-like token goes to `search_graph`, and a descriptive multi-word query gets a keyword fallback over the graph - there is no semantic-search arm.
   - `query_graph`: not full Cypher - exactly one pattern shape, `MATCH (a:Kind)-[:EDGE_KIND]->(b:Kind) [WHERE a.name = 'value' or b.name = 'value'] RETURN a|b`. `Kind` is `Function`, `Type`, `File`, `Section`, `Tag`, `Project`, `Package` or `CanvasNode`. Fails with a clear error for anything outside that shape rather than guessing.
 
-**Control API (for OpenCode panels / legacy GUI, not MCP)**
+**Control API (for the OpenCode panels, not MCP)**
 - Unix socket, same JSON-RPC framing for consistency, but a distinct method namespace (`status.*`, `config.*`, `search.adhoc`).
 - Exposes: indexing status/progress, per-project stats, config get/set, manual reindex trigger, ad-hoc search for the panels' search box. The OpenCode plug wraps the read-only subset in a typed RPC contract; no view opens this socket directly.
 
-**Desktop GUI — "NexusContext Manager" (deprecated; maintenance-only)**
-- GTK4 + `libadwaita` via `gtk-rs`, native Ubuntu/GNOME look, Linux/GNOME-only. CI and release builds exclude it on macOS/Windows.
-- **Deprecation notice:** new interactive work belongs in the OpenCode plug (`integrations/opencode-nexuscontext/`), which exposes the same daemon data through a typed RPC contract, a cross-platform TUI session panel, and an experimental Desktop panel. See [#107](https://github.com/devNalyx/NexusContext/issues/107). The GTK app will be removed after that panel reaches parity; it receives no new features.
-- Views in current source: Dashboard (status + inotify watch budget), Projects (index/reindex/import/export/delete), Search, Architecture, Visualize (Graphviz PNG), Review (read-only), Usage (lifetime aggregates), Logs (last 300 lines). There is no Config view in current source, despite older docs.
-- Talks to the daemon exclusively over the control socket. Never touches stdio.
-- Not required to be running for the daemon or MCP integrations to work — it's a management/inspection tool.
+**Harness integration — OpenCode plugin** *(`integrations/opencode-nexuscontext/`)*
+- The only interactive surface: injects bounded, verified memory into the model's real context, keeps a per-session context ledger, and renders a `/nexus` TUI session panel plus an experimental Desktop panel beside OpenCode's Context tab — all through one typed RPC contract over the control API; no view opens the socket directly.
+- Install once for every project with `nexus install opencode --global --yes`.
+- The GTK4 "NexusContext Manager" app and GNOME Shell extension were removed in v0.1.33 (issue #148, ADR 0024) after the panels reached parity in v0.1.26 (#107).
 
 **Third-Party CLI Integrations** *(`integrations/`, outside the daemon's own release cycle)*
 - `integrations/opencode-nexuscontext-statusline/` (Phase 31, #11): an opencode plugin that mirrors `get_session_usage`'s "reads avoided" tally to disk as an agentic session progresses. Not a rendered status line - opencode has no plugin hook for its own status bar yet (linked issues in that directory's README) - so this ships the live data feed and documents wiring it into an external status line (tmux, `ocstatusline`) as the honest stopgap.
-
-**GNOME Shell Extension (optional, thin)**
-- Deliberately minimal: a top-bar indicator only.
-  - Icon changes state (idle / indexing / error).
-  - Dropdown: quick stats + a "Search…" entry that either does an inline quick lookup or launches the full GTK4 app.
-- Runs inside `gnome-shell`'s process (GJS) — this is why it must stay thin. Anything heavier belongs in the GTK4 app, not the extension: Shell extensions that do real work are a common source of Shell crashes and are the most likely part of this stack to break across GNOME version upgrades.
 
 ## 3. Technical Stack
 
@@ -106,9 +98,8 @@ The daemon runs as a `systemd --user` service on Linux (Windows ships the MCP se
 | Parsing | tree-sitter via community `TAGS_QUERY` conventions (12 languages incl. F#; project-owned queries for C/C++/F#) plus static MSBuild reading and a hand-rolled markdown heading parser for `.md`/`.markdown` docs |
 | Optional LSP enrichment | `rust-analyzer` only today, opt-in via `[lsp] enabled = true` + `--deep`; never runs on the ordinary auto-reindex path (see ADR 0008) |
 | MCP transport | JSON-RPC 2.0 over stdio |
-| GUI/control transport | JSON-RPC 2.0 over Unix domain socket |
-| GUI toolkit | GTK4 + libadwaita (`gtk-rs`), Linux only |
-| Shell integration | GNOME Shell extension (GJS), status-only |
+| Control transport | JSON-RPC 2.0 over Unix domain socket (OpenCode panels, CLI daemon checks) |
+| Harness integration | OpenCode plugin: context injection, session ledger, TUI + experimental Desktop panels |
 | Auto-sync | `notify-debouncer-mini`, 2s debounce, `serve`-mode only, bounded watcher channel |
 | Config | TOML, `~/.config/nexuscontext/config.toml` + env var overrides (`NEXUS_CONFIG_DIR`, `NEXUS_CACHE_DIR`, `NEXUS_LOG_LEVEL`, `NEXUS_LOG_FORMAT=json`) |
 | Data dir | `~/.local/share/nexuscontext/` (or `NEXUS_CACHE_DIR` if set) |
@@ -129,10 +120,9 @@ It is intentionally **not** current-state documentation. For current behavior, u
 ## 5. Why This Counts as "Full-Fledged"
 
 A daemon alone is a backend, not a tool. What makes this complete for a Linux desktop user:
-- Headless-first: daemon + MCP server work with zero GUI, so IDE/agent integration isn't blocked on the GUI being built.
-- A real inspection/management surface (GTK4 app) for the parts a CLI is bad at — browsing search results, seeing indexing status at a glance.
-- Desktop-native integration (top-bar status) without over-investing in Shell extension surface area, which is the most fragile part of any GNOME-integrated tool.
-- Proper packaging (.deb/Flatpak + systemd unit) so it installs and runs like a normal Ubuntu service, not a script someone has to remember to start.
+- Headless-first: daemon + MCP server work with no UI at all, so IDE/agent integration never waits on one.
+- Inspection lives where the work happens: the harness plugin's panels and context injection, not a separate desktop app to maintain per platform.
+- Proper packaging (.deb/.rpm/tarball + systemd user unit) so it installs and runs like a normal service, not a script someone has to remember to start.
 
 ## 6. Open Risks / Decisions to Revisit
 
@@ -141,6 +131,6 @@ A daemon alone is a backend, not a tool. What makes this complete for a Linux de
 - ~~**Embedding endpoint availability**~~ — resolved in Phase 12: a down/misconfigured endpoint returns a specific, actionable error (not a crash or a hang) both at query time and mid-reindex, verified directly against a real unreachable-endpoint test.
 - ~~**Remote embedding endpoint = network exposure of code**~~ — resolved in Phase 7: `Config::embeddings_policy()` refuses a non-loopback/non-private endpoint unless `allow_remote = true` is set explicitly, both in `config.toml` directly and via the GUI's Config tab checkbox.
 - ~~**File watcher cost on large repos**~~ — resolved: the live auto-sync watcher (added after the original 10 phases, see below) debounces at 2s and filters obvious noise directories (`.git`, `target`, `node_modules`, `.nexuscontext`) before triggering a reindex. Extended in Phase 18 for cost *at scale* (many registered projects, not just one large one): a project not queried in `warm_window_secs` (6h default) stops being actively watched at all, with a synchronous catch-up reindex the next time it's actually queried. Phase 19 closed the remaining gap on a *single* actively-watched large project: `notify`'s Linux backend watches file opens, not just writes, so a reindex's own reads of every source file were re-triggering the next reindex indefinitely - fixed by unwatching for the duration of each reindex and giving the gap before the next attempt (`MIN_REINDEX_GAP`, 180s) enough margin to absorb the watch's own re-registration noise.
-- **GNOME extension version churn** — GNOME Shell extensions frequently break across major GNOME releases; treat Phase 4 as low-priority/optional and keep it thin enough to be cheap to fix.
+- ~~**GNOME extension version churn**~~ — resolved by removal in v0.1.33: the GNOME Shell extension and GTK app are gone (issue #148, ADR 0024).
 - **Graph incremental-update correctness** — on file change, edges referencing the changed file (e.g. `CALLS` into a renamed function) must be retracted and rebuilt, not just the file's own nodes appended. Worth a full-reindex fallback if incremental graph diffing gets too complex early on.
 - **Bundled vs. network embedding model** — an alternative worth keeping in mind is embedding a small model directly in the binary (zero external process, at the cost of a fixed model). We're deliberately choosing the opposite tradeoff — a configurable external endpoint gives model choice and reuse of whatever's already running, at the cost of "semantic search needs something else up." Worth revisiting only if "zero external dependencies" becomes a hard requirement later; the graph layer already covers the tool's core value without embeddings either way.

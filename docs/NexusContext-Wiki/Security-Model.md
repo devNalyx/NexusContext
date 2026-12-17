@@ -54,7 +54,7 @@ itself part of the record this project keeps.
   - Every other tool's `limit` passes through a shared `clamp_limit()`
     capped at `SERVER_MAX_LIMIT` (200) regardless of what a caller asks
     for.
-  - `trace_call_path` and the GUI's call-graph visualization both take a
+  - `trace_call_path` and the control API's `viz.call_graph` (panels' graph tab) both take a
     caller-supplied `depth` for how far the BFS fans out across the
     `CALLS`/`CALLS_RESOLVED` graph — traversal cost grows combinatorially
     with it on a densely-connected graph, so it's capped independently of
@@ -368,7 +368,7 @@ is no *authentication* on the control socket (no identity/credential
 check), only filesystem permissions: the socket file itself is owner-only
 (`0600`), and the runtime dir it lives in is `0700` under the default
 systemd deployment. This daemon is designed to run as the user's own
-process, talked to by the user's own agent and the user's own GUI, not
+process, talked to by the user's own agent and the user's own harness panels, not
 exposed to any other principal.
 
 ## Related

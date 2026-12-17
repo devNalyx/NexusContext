@@ -1,27 +1,27 @@
 # Installing and Using NexusContext
 
-This covers what's actually built and working today (see the full phase-by-phase roadmap in `README.md`). MCP/CLI flows are cross-platform; the Ubuntu/GNOME notes apply to the legacy GTK GUI and shell extension.
+This covers what's actually built and working today (see the full phase-by-phase roadmap in `README.md`). MCP/CLI flows are cross-platform; interactive views are the OpenCode plugin panels (section 6). The GTK GUI and GNOME extension were removed in v0.1.33.
 
 ## 0. Download a release (Linux/macOS/Windows)
 
 Tagged releases publish real binaries via GitHub Actions - no toolchain needed. Grab the latest from the [Releases page](https://github.com/devNalyx/NexusContext/releases):
 
-- **Linux**: a `.deb` or `.rpm`, or a plain `nexuscontext-linux-<x86_64|arm64>.tar.gz` for other distros - full daemon/CLI plus the deprecated GTK GUI, either architecture.
-- **macOS**: `nexuscontext-macos-aarch64.tar.gz` (Apple Silicon) - CLI + full daemon (`nexusd mcp` and `nexusd serve` both work), no native GUI build for macOS. Intel Macs run this fine under Rosetta 2; a native `x86_64` build was attempted but dropped after GitHub's own runner class for it never assigned a runner (a real capacity constraint, not a workflow bug - see `release.yml`). Unsigned binaries need `xattr -d com.apple.quarantine <binary>` or a right-click-Open the first time, since they aren't notarized.
-- **Windows**: `nexuscontext-windows-<x86_64|arm64>.zip` - `nexus` CLI + `nexusd mcp` only. `nexusd serve` (the control API behind the OpenCode panels, plus the background watcher and legacy GUI target) isn't supported yet - see [issue #16](https://github.com/devNalyx/NexusContext/issues/16). Every MCP tool works fully without it; reindex manually (`nexus reindex`) rather than relying on the background watcher to keep a project warm.
+- **Linux**: a `.deb` or `.rpm`, or a plain `nexuscontext-linux-<x86_64|arm64>.tar.gz` for other distros - full daemon/CLI plus the systemd user unit, either architecture.
+- **macOS**: `nexuscontext-macos-aarch64.tar.gz` (Apple Silicon) - CLI + full daemon (`nexusd mcp` and `nexusd serve` both work). Intel Macs run this fine under Rosetta 2; a native `x86_64` build was attempted but dropped after GitHub's own runner class for it never assigned a runner (a real capacity constraint, not a workflow bug - see `release.yml`). Unsigned binaries need `xattr -d com.apple.quarantine <binary>` or a right-click-Open the first time, since they aren't notarized.
+- **Windows**: `nexuscontext-windows-<x86_64|arm64>.zip` - `nexus` CLI + `nexusd mcp` only. `nexusd serve` (the control API behind the OpenCode panels, plus the background watcher) isn't supported yet - see [issue #16](https://github.com/devNalyx/NexusContext/issues/16). Every MCP tool works fully without it; reindex manually (`nexus reindex`) rather than relying on the background watcher to keep a project warm.
 
 Otherwise, build from source:
 
 ## 1. Build from source
 
-Requires Rust (stable) and, only for the deprecated GTK GUI, GTK4 + libadwaita dev headers:
+Requires Rust (stable) and a C toolchain (the tree-sitter grammars compile C at build time):
 
 ```bash
-sudo apt install libgtk-4-dev libadwaita-1-dev pkg-config build-essential
+sudo apt install pkg-config build-essential
 cargo build --release
 ```
 
-This produces `target/release/{nexusd, nexus, nexuscontext-gui}`.
+This produces `target/release/{nexusd, nexus}`.
 
 ## 2. Install the daemon + CLI (`.deb`)
 
@@ -35,7 +35,7 @@ This installs `nexusd` and `nexus` to `/usr/bin/`, and the systemd user unit to 
 
 ## 3. Run the daemon
 
-**As a background service** (for the OpenCode panels, and for the legacy GTK/GNOME surfaces, to talk to) - the packaged systemd unit is Linux-only. `nexusd serve` itself also runs on macOS (just start it directly, e.g. `nexusd serve &`, or wire up your own `launchd` agent - no packaged one is shipped yet) but isn't supported on Windows at all yet (see [issue #16](https://github.com/devNalyx/NexusContext/issues/16)):
+**As a background service** (for the OpenCode panels to talk to) - the packaged systemd unit is Linux-only. `nexusd serve` itself also runs on macOS (just start it directly, e.g. `nexusd serve &`, or wire up your own `launchd` agent - no packaged one is shipped yet) but isn't supported on Windows at all yet (see [issue #16](https://github.com/devNalyx/NexusContext/issues/16)):
 
 ```bash
 systemctl --user enable --now nexuscontext.service
@@ -142,29 +142,34 @@ By default only 13 of these 31 are actually advertised to an agent (the `standar
 
 `vault_context` is an opt-in read tool (`full` preset or explicit `enabled`) for wikilinks, backlinks, tags and a bounded note map. It requires `[vault_index] enabled = true` in `config.toml`, then a reindex of the vault; otherwise it errors clearly. Only link/tag identifiers, line numbers and resolution status are indexed — never note values, callout bodies, embeds, Canvas text or fetched targets. The five read tools `search_code`, `search_graph`, `get_file_context`, `get_architecture` and `vault_context` also accept an optional explicit `"sources": ["id-or-resource-uri", ...]` array (max 16, enabled registered sources only, mutually exclusive with `repo_path`) with a grouped, per-source response. There is no implicit federation and no new tool name. See the wiki's [[Obsidian-Secondbrain]] page.
 
-## 6. Desktop GUI (deprecated — maintenance only)
+## 6. Interactive panels (OpenCode)
 
 ```bash
-nexuscontext-gui
+nexus install opencode --global --yes
 ```
 
-**Deprecated:** this GTK4/libadwaita app is Linux/GNOME-only and receives no new features. New interactive work goes into the OpenCode plug's TUI session panel (`/nexus`) and Desktop panel; see [#107](https://github.com/devNalyx/NexusContext/issues/107). It will be removed after those reach parity.
+Installs the OpenCode plugin for every project: a `/nexus` TUI session panel
+(status, sources, projects, search, review, architecture, call graph, stats,
+logs) and an experimental Desktop panel beside OpenCode's Context tab. Both
+read live data from `nexusd serve` (section 3), so the daemon must be running.
+Project reindex/import/export are panel actions; removal needs an explicit
+`confirm: "delete"`. Everything is also available from the `nexus` CLI.
 
-Requires `nexusd serve` (the systemd unit above) to be running - the GUI is a client of the control socket, not a standalone tool. Current source has eight views: Dashboard (status + inotify watch budget), Projects (index/reindex/import/export/delete), Search, Architecture, Visualize (Graphviz PNG), Review (read-only), Usage (lifetime aggregates), Logs (last 300 lines). The Config tab described in older docs no longer exists.
-
-## 7. GNOME Shell extension (optional)
+The GTK4 "NexusContext Manager" app and the GNOME Shell top-bar extension were
+**removed in v0.1.33** (issue #148, ADR 0024). If you installed the extension
+by hand, remove it with:
 
 ```bash
-cp -r extension/nexuscontext@nexuscontext.local ~/.local/share/gnome-shell/extensions/
+gnome-extensions disable nexuscontext@nexuscontext.local
+rm -rf ~/.local/share/gnome-shell/extensions/nexuscontext@nexuscontext.local
 ```
 
-New extensions require a Shell restart to be picked up (log out/in on Wayland). After that:
+## 7. Sharing an index
 
-```bash
-gnome-extensions enable nexuscontext@nexuscontext.local
-```
-
-Shows a top-bar icon with daemon status and a launcher for the GUI.
+`nexus export <project>` writes `.nexuscontext/index.db.zst` into the project
+so a teammate can commit it; `nexus import <checkout>` loads it instead of
+reindexing from scratch. The OpenCode panel's Projects tab exposes the same
+two actions.
 
 ## 8. Configuration
 
@@ -189,14 +194,11 @@ enabled = false
 
 Env var overrides: `NEXUS_CONFIG_DIR` (config dir, i.e. where `config.toml` lives), `NEXUS_CACHE_DIR` (data dir), `NEXUS_LOG_LEVEL` (`trace`/`debug`/`info`/`warn`/`error`), `NEXUS_LOG_FORMAT=json` (structured logs, `serve`/`mcp` modes both support it).
 
-The GUI's Projects tab also has **Import** (top row, next to Index/Reindex - point it at a path with a `.nexuscontext/index.db.zst` artifact, e.g. one a teammate exported and committed) and, per project, **Export** (writes that same artifact into the project so it can be shared) - the same `nexus export`/`nexus import` CLI commands, now reachable without leaving the GUI.
-
 ## Known limitations (see `README.md` for full detail)
 
 - Call resolution is name-based, not import-aware: same-file matches win, and a cross-file call resolves only when the callee name is unique project-wide. Two files defining the same-named function, with no local match in the caller's file, stays unresolved rather than guessing wrong.
-- 11 languages supported (Rust, Python, JavaScript, TypeScript/TSX, Go, Java, C, C++, C#, Ruby, PHP), but call-graph quality varies: solid for Rust/Python/JS/TS/Go/Java/Ruby; structural-only (functions/types work, but no call edges) for C/C++/C#/PHP, since those languages' community-maintained tag queries don't capture calls the same way - see `language.rs` for specifics.
+- 12 languages supported (Rust, Python, JavaScript, TypeScript/TSX, Go, Java, C, C++, C#, F#, Ruby, PHP), all with name-matched call edges; only Rust gets semantic (LSP) resolution, opt-in. Every reindex reports per-language coverage and skipped file types - see the wiki's Language-Support and Known-Limitations pages. MSBuild project files add declared project/package reference edges (read statically, never evaluated).
 - Reindexing is a full rebuild, not an incremental diff (though concurrent rebuilds of the same project are now safe - see above).
 - A project not queried within `warm_window_secs` (6h default) stops being auto-watched in the background - the first tool call after that gap pays for a synchronous full reindex before returning results, which can take minutes on a large project, rather than the usual near-instant response.
-- `query_graph`'s Cypher-lite supports exactly one pattern shape (`MATCH (a:Kind)-[:EDGE]->(b:Kind) [WHERE ...] RETURN a|b`) - not a real query language. `Kind` can also be `Section` (a markdown heading) alongside `Function`/`Type`/`File`.
-- `search_code`'s full-text index covers files tree-sitter parses (any of the 11 supported languages) plus markdown docs (`.md`/`.markdown`, headings extracted into `Section` nodes with `CONTAINS` edges for nesting). YAML/JSON (`.yaml`/`.yml`/`.json`) is **opt-in** via `[config_index] enabled = true` — key paths, document numbers and line ranges are searchable, with explicit `parsed`/`partial`/`unsupported` states and `exclude` globs applied before ingestion. No templating language is rendered; `metadata_only` avoids storing raw values. Plain `.txt` and other file types remain unindexed. See [[Configuration]] and [[Known-Limitations]].
-- The Flatpak manifest (`packaging/flatpak/`) hasn't been built - see its README for the remaining steps.
+- `query_graph`'s Cypher-lite supports exactly one pattern shape (`MATCH (a:Kind)-[:EDGE]->(b:Kind) [WHERE ...] RETURN a|b`) - not a real query language. `Kind` is `Function`, `Type`, `File`, `Section`, `Tag`, `Project`, `Package` or `CanvasNode`.
+- `search_code`'s full-text index covers files tree-sitter parses (any of the 12 supported languages) plus markdown docs (`.md`/`.markdown`, headings extracted into `Section` nodes with `CONTAINS` edges for nesting). MSBuild project files and `.canvas` files are graph-only, never full-text indexed. YAML/JSON (`.yaml`/`.yml`/`.json`) is **opt-in** via `[config_index] enabled = true` — key paths, document numbers and line ranges are searchable, with explicit `parsed`/`partial`/`unsupported` states and `exclude` globs applied before ingestion. No templating language is rendered; `metadata_only` avoids storing raw values. Plain `.txt` and other file types remain unindexed. See [[Configuration]] and [[Known-Limitations]].

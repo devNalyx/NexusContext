@@ -187,7 +187,7 @@ strong{color:var(--ink);font-weight:600}
           <div class="card"><div class="num">02 — WHAT</div><h3>Capabilities</h3><p>From a claim to a concrete tool surface: indexing, graph queries, call tracing, FTS search, LSP-resolved symbols, memory.</p></div>
           <div class="card copper"><div class="num">03 — SHAPE</div><h3>Solution design</h3><p>The topology of clients, daemon and stores — and the crate-level architecture that keeps the boundary clean.</p></div>
           <div class="card"><div class="num">04 — THINK</div><h3>Data + memory</h3><p>The graph model, the ingestion pipeline, and the two memory systems with their human approval gates.</p></div>
-          <div class="card"><div class="num">05 — WIRE</div><h3>Integration</h3><p>MCP dispatch, the OpenCode plugin, CLI, GUI, control socket and the background watcher.</p></div>
+          <div class="card"><div class="num">05 — WIRE</div><h3>Integration</h3><p>MCP dispatch, the OpenCode plugin, CLI, control socket and the background watcher.</p></div>
           <div class="card copper"><div class="num">06 — RUN</div><h3>Operating model</h3><p>Local-first deployment, configuration, privacy and trust — then the whole system in one picture.</p></div>
         </div>
       </div>
@@ -402,7 +402,7 @@ strong{color:var(--ink);font-weight:600}
             <rect x="35" y="142" width="260" height="72" rx="10" class="svgbg"/>
             <text x="55" y="170" class="svgt">Any MCP client</text><text x="55" y="192" class="svts">stdio JSON-RPC 2.0</text>
             <rect x="35" y="232" width="260" height="72" rx="10" class="svgbg"/>
-            <text x="55" y="260" class="svgt">nexus CLI · legacy GUI</text><text x="55" y="282" class="svts">human surface · control socket</text>
+            <text x="55" y="260" class="svgt">nexus CLI</text><text x="55" y="282" class="svts">human surface · control socket</text>
 
             <rect x="385" y="52" width="360" height="300" rx="14" class="svgbg" style="stroke-width:1.6"/>
             <text x="565" y="84" text-anchor="middle" class="svgt" style="font-size:18px">nexusd</text>
@@ -449,7 +449,7 @@ strong{color:var(--ink);font-weight:600}
             <rect x="185" y="40" width="180" height="54" rx="9" class="svga"/><text x="275" y="72" text-anchor="middle" class="svgt">nexusd · MCP</text>
             <rect x="380" y="40" width="180" height="54" rx="9" class="svgbg"/><text x="470" y="72" text-anchor="middle" class="svgt">nexus CLI</text>
             <rect x="575" y="40" width="180" height="54" rx="9" class="svgbg"/><text x="665" y="72" text-anchor="middle" class="svgt">OpenCode plug</text>
-            <rect x="770" y="40" width="180" height="54" rx="9" class="svgbg"/><text x="860" y="72" text-anchor="middle" class="svgt">GTK GUI (legacy)</text>
+            <rect x="770" y="40" width="180" height="54" rx="9" class="svgbg"/><text x="860" y="72" text-anchor="middle" class="svgt">systemd user unit</text>
 
             <text x="568" y="132" text-anchor="middle" class="svgm">DAEMON · nexusd</text>
             <rect x="185" y="146" width="765" height="62" rx="10" class="svgbg"/>
@@ -808,7 +808,7 @@ strong{color:var(--ink);font-weight:600}
             <text x="704" y="232" class="svts">Deliberate pull can lower trust — never these five blocks.</text>
 
             <rect x="60" y="292" width="1050" height="42" rx="9" class="svga"/>
-            <text x="82" y="318" class="svts">No MCP tool and no RPC method can approve memory · source registration is provenance only · GTK review tab is read-only · OKF import never upgrades trust</text>
+            <text x="82" y="318" class="svts">No MCP tool and no RPC method can approve memory · source registration is provenance only · panel review tab is read-only · OKF import never upgrades trust</text>
           </svg>
         </div>
       </div>
@@ -883,8 +883,8 @@ strong{color:var(--ink);font-weight:600}
             <li>Half of inotify max_user_watches</li>
           </ul></div>
           <div class="card"><div class="num">PLATFORMS</div><h3>Tiered, stated plainly</h3><ul>
-            <li><strong>Linux</strong> — full parity: MCP, serve, watcher, GUI</li>
-            <li><strong>macOS</strong> — CLI + daemon, no GTK</li>
+            <li><strong>Linux</strong> — full parity: MCP, serve, watcher, panels, .deb/.rpm</li>
+            <li><strong>macOS</strong> — CLI + daemon (serve + panels)</li>
             <li><strong>Windows</strong> — CLI + MCP only; all tools work</li>
             <li>6 platform × arch builds</li>
           </ul>
@@ -933,7 +933,7 @@ strong{color:var(--ink);font-weight:600}
             <text x="568" y="24" text-anchor="middle" class="svgm">AGENT SURFACE</text>
             <rect x="300" y="36" width="230" height="50" rx="9" class="svga"/><text x="415" y="66" text-anchor="middle" class="svgt">OpenCode plug</text>
             <rect x="555" y="36" width="230" height="50" rx="9" class="svgbg"/><text x="670" y="66" text-anchor="middle" class="svgt">Any MCP client</text>
-            <rect x="810" y="36" width="180" height="50" rx="9" class="svgbg"/><text x="900" y="66" text-anchor="middle" class="svgt">CLI · GUI</text>
+            <rect x="810" y="36" width="180" height="50" rx="9" class="svgbg"/><text x="900" y="66" text-anchor="middle" class="svgt">nexus CLI</text>
 
             <rect x="180" y="118" width="800" height="196" rx="14" class="svgbg" style="stroke-width:1.6"/>
             <text x="580" y="146" text-anchor="middle" class="svgt" style="font-size:18px">nexusd — one process, no LLM</text>

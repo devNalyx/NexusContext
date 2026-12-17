@@ -32,7 +32,7 @@ files directly.
 
 ## Warm vs. cold: not every registered project stays watched
 
-A project not queried (via any MCP tool, the CLI, or the GUI) within
+A project not queried (via any MCP tool, the CLI, or the panels) within
 `warm_window_secs` (6h default, see [[Configuration]]) is **cold** and
 drops out of the active watch set entirely — it stops costing an inotify
 watch, not just stops triggering reindexes. Judged **only** on
@@ -123,7 +123,7 @@ and immediately re-admitted on the very next sync under sustained real
 pressure (caught in code review, not a live incident).
 
 Watch health (budget/used/pressure-event count) is surfaced via
-`status.get` and the GUI Dashboard — a non-zero `pressure_events` count is
+`status.get` and the panels' `status` tab — a non-zero `pressure_events` count is
 the signal that `fs.inotify.max_user_watches` is actually constraining
 real usage on a given machine.
 

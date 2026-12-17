@@ -797,7 +797,7 @@ fn compute_budget(system_limit: usize) -> usize {
 }
 
 /// Reads `/proc/sys/fs/inotify/max_user_watches` (Linux-specific, matching
-/// this project's existing Ubuntu/GNOME-first scope - notify's inotify
+/// the watcher's Linux-first scope - notify's inotify
 /// backend is Linux-only regardless) and applies `compute_budget`'s safety
 /// fraction. Falls back to `FALLBACK_SYSTEM_WATCH_LIMIT` if the file can't
 /// be read or parsed (non-Linux, permissions, a sandboxed environment

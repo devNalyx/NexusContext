@@ -76,7 +76,7 @@ See [[Configuration]], [[Obsidian-Secondbrain]] and ADR 0022.
 
 | Tool | What it does |
 |---|---|
-| `get_session_usage` | Per-tool call/error/output-byte counters (plus a rough bytes/4 token estimate) for *this* MCP session only — in-memory, resets when the `nexusd mcp` process does. Also reports `schema_tax` (`bytes_ceiling`/`estimated_tokens_ceiling` for the full catalog, and `bytes_advertised`/`estimated_tokens_advertised` for the preset-filtered set this connection actually received) and `reads_avoided` (an auditable, conservative counterfactual — successful calls to an explicit tool allow-list that plausibly substituted a manual read/grep). When a harness plug has reported usage, a separate `harness` object carries provider-reported tokens/cost and `sources` explains why those numbers are never summed with the bytes/4 estimates. Not the lifetime totals `stats.get`/the GUI Usage tab show — see [[Storage-and-Data-Model]] for those. |
+| `get_session_usage` | Per-tool call/error/output-byte counters (plus a rough bytes/4 token estimate) for *this* MCP session only — in-memory, resets when the `nexusd mcp` process does. Also reports `schema_tax` (`bytes_ceiling`/`estimated_tokens_ceiling` for the full catalog, and `bytes_advertised`/`estimated_tokens_advertised` for the preset-filtered set this connection actually received) and `reads_avoided` (an auditable, conservative counterfactual — successful calls to an explicit tool allow-list that plausibly substituted a manual read/grep). When a harness plug has reported usage, a separate `harness` object carries provider-reported tokens/cost and `sources` explains why those numbers are never summed with the bytes/4 estimates. Not the lifetime totals `stats.get`/the panel `stats` tab show — see [[Storage-and-Data-Model]] for those. |
 
 ## Query & manage
 
@@ -163,7 +163,7 @@ for `get_session_usage` joining `standard`, and Phase 31 for its
 
 Every tool here works identically on Linux, macOS, and Windows — none of
 them depend on `nexusd serve` (the control API behind the OpenCode panels,
-background watcher, legacy GUI target), which is the one piece not yet
+background watcher), which is the one piece not yet
 ported to Windows. See
 [[Known-Limitations]].
 

@@ -721,8 +721,8 @@
       </div>
       <div class="card">
         <div class="node-mark"></div>
-        <h3>Agent-first, not dashboard-first</h3>
-        <p>The primary interactive surface is the OpenCode plug: a typed-RPC TUI session panel (<code>/nexus</code>) plus an experimental Desktop panel, both read-only over the same daemon data. The older GTK4 manager and GNOME Shell indicator are deprecated/legacy, not the roadmap. Call-graph visualization renders a bounded neighborhood, not an unreadable whole-project hairball.</p>
+        <h3>Lives in your harness, not a dashboard</h3>
+        <p>No separate desktop app: NexusContext reaches you through the agent harness. MCP tools for the agent; the OpenCode plugin injects verified memory into the real context, keeps a session ledger, and adds a <code>/nexus</code> TUI panel plus an experimental Desktop panel beside the Context tab. Call-graph views stay a bounded neighborhood, not an unreadable whole-project hairball.</p>
       </div>
       <div class="card">
         <div class="node-mark"></div>
@@ -865,7 +865,7 @@
     <div class="section-head">
       <div class="kicker">How it fits together</div>
       <h2>One daemon, two transports, one optional resolver</h2>
-      <p>stdio is reserved for MCP agents; a Unix socket serves the OpenCode panels through one typed RPC contract (and the legacy GTK/GNOME surfaces) — they never compete for the same pipe. LSP enrichment runs only inside an explicit <code>deep</code> reindex.</p>
+      <p>stdio is reserved for MCP agents; a Unix socket serves the OpenCode panels through one typed RPC contract — they never compete for the same pipe. LSP enrichment runs only inside an explicit <code>deep</code> reindex.</p>
     </div>
     <div class="diagram-wrap">
       <svg viewBox="0 0 730 300" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Architecture diagram: MCP clients connect to nexusd mcp over stdio, OpenCode panels connect to nexusd serve over a Unix socket through typed RPC, both share graph.db, and an explicit deep reindex spawns an optional rust-analyzer process feeding resolved edges back into graph.db.">
@@ -1015,7 +1015,7 @@
     <div class="platform-table-wrap">
       <table class="platform-table">
         <thead>
-          <tr><th>Platform</th><th>Architectures</th><th><code>nexusd mcp</code></th><th><code>nexusd serve</code></th><th>Legacy GTK GUI</th></tr>
+          <tr><th>Platform</th><th>Architectures</th><th><code>nexusd mcp</code></th><th><code>nexusd serve</code></th><th>OpenCode panels</th></tr>
         </thead>
         <tbody>
           <tr>
@@ -1030,10 +1030,10 @@
             <td class="mono">arm64<span style="color:var(--paper-faint);"> (x86_64 via Rosetta 2)</span></td>
             <td class="yes">&check;</td>
             <td class="yes">&check;</td>
-            <td class="no">—</td>
+            <td class="yes">&check;</td>
           </tr>
           <tr>
-            <td>Windows <span class="tag new" style="margin-left:6px;">new</span></td>
+            <td>Windows</td>
             <td class="mono">x86_64 &middot; arm64</td>
             <td class="yes">&check;</td>
             <td class="no">—</td>
@@ -1064,7 +1064,7 @@ nexus install</pre>
     </div>
     <p class="install-note">
       Prefer a prebuilt binary? Grab a <code>.deb</code>, <code>.rpm</code>, or <code>.tar.gz</code> for Linux/macOS, or a <code>.zip</code> for Windows, for either architecture, from
-      <a href="https://github.com/devNalyx/NexusContext/releases/latest">the latest release</a> instead. Full walkthrough — OpenCode install, config, packaging, and the legacy GTK/GNOME notes — in
+      <a href="https://github.com/devNalyx/NexusContext/releases/latest">the latest release</a> instead. Full walkthrough — OpenCode install, config and packaging — in
       <a href="https://github.com/devNalyx/NexusContext/blob/main/INSTALL.md">INSTALL.md</a>.
     </p>
   </section>
