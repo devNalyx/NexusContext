@@ -11,11 +11,13 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 
-/// Control API for the GUI/GNOME extension, not for MCP clients - same
-/// JSON-RPC framing as the stdio transport, but a distinct method
-/// namespace (`status.*`, `config.*`, `projects.*`, `search.*`) and a
-/// different transport (Unix domain socket instead of stdio), so a GUI
-/// session never competes with whatever MCP client is attached to stdio.
+/// Control API for the OpenCode plugin panels (and the CLI's daemon checks),
+/// not for MCP clients - same JSON-RPC framing as the stdio transport, but a
+/// distinct method namespace (`status.*`, `config.*`, `projects.*`,
+/// `search.*`) and a different transport (Unix domain socket instead of
+/// stdio), so a panel never competes with whatever MCP client is attached to
+/// stdio. (The GTK GUI and GNOME extension that first used it were removed
+/// in v0.1.33, issue #148.)
 pub fn serve(socket_path: PathBuf) -> Result<()> {
     let listener = bind_socket(&socket_path)?;
     tracing::info!(socket = %socket_path.display(), "control API listening");
@@ -115,23 +117,22 @@ fn handle_connection(stream: UnixStream) -> Result<()> {
 fn dispatch(method: &str, params: Value) -> Result<Value> {
     tracing::debug!(method, "control request received");
     // Same "actually used" signal as the MCP tool-call path in tools.rs -
-    // the GUI talks to this control API, not the MCP tool list, so without
+    // the panels talk to this control API, not the MCP tool list, so without
     // this the registry would only ever see last_queried_unix move for
-    // MCP-driven usage and never for someone just using the GUI directly.
+    // MCP-driven usage and never for someone just using the panels.
     //
     // Deliberately touch_queried only, NOT nexus_index::touch_and_catchup -
     // a v0.1.11 regression, found live within hours of release, briefly had
     // this call the full catch-up-if-cold reindex here too. That's wrong
-    // for this transport specifically: nexus-gui's client.rs calls this
-    // synchronously on GTK's main thread, on the documented assumption that
-    // a control-socket round-trip is sub-millisecond (see its own comment).
-    // A catch-up reindex against a cold project can take minutes - blocking
-    // the GTK main thread for that long freezes the whole app, and the
-    // window manager/compositor kills it as unresponsive well before a
-    // reindex like that finishes. tools.rs's MCP dispatch and the CLI don't
-    // have this problem (a slow tool call or a CLI command blocking is
-    // normal, expected UX, not a frozen persistent GUI event loop), so only
-    // this transport needed to be reverted.
+    // for this transport specifically: its clients are interactive panels
+    // that expect a control-socket round-trip to be near-instant. A catch-up
+    // reindex against a cold project can take minutes; the original GTK
+    // client called this on its main thread and froze until the compositor
+    // killed it (the v0.1.11 incident), and a panel waiting minutes on a
+    // status read is the same failure in a different UI. tools.rs's MCP
+    // dispatch and the CLI don't have this problem (a slow tool call or a
+    // blocking CLI command is normal, expected UX), so only this transport
+    // skips the catch-up.
     if method != "projects.delete" {
         if let Some(repo_path) = params.get("repo_path").and_then(|v| v.as_str()) {
             nexus_index::touch_queried(std::path::Path::new(repo_path));
