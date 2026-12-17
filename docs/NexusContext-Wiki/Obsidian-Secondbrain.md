@@ -85,12 +85,30 @@ name. The grouped response keeps per-source `id`, `kind`, `resource`,
 `selected_by` and a note stating that registration is provenance, not fact
 approval. A worked envelope is in [[MCP-Tools]] and [[Configuration]].
 
+## Canvas (`.canvas`)
+
+With `[vault_index] enabled = true`, JSON Canvas files are ingested as
+**structure only** (issue #144): each canvas node becomes a `CanvasNode`
+(stable canvas id and type), canvas edges become `CANVAS_LINK`, and a file
+card that names an indexed note gets `CANVAS_REFERS_TO` to that note's
+existing `File` node, so the note is never duplicated. Wikilinks that target
+a `.canvas` file (e.g. `[[Project graph.canvas]]`) now resolve like any other
+file link. Query with `query_graph`, e.g.
+`MATCH (a:CanvasNode)-[:CANVAS_REFERS_TO]->(b:File) RETURN b`.
+
+Never stored: text-card bodies, link URLs (never fetched), group and edge
+labels, colors, geometry. Canvas files are not full-text indexed. Malformed
+JSON, duplicate ids, dangling edges, file cards outside the root and
+missing/excluded targets are reported as `diagnostics` in
+`get_architecture`'s `coverage`, never followed. Canvas edges are distinct
+kinds and never appear in call or build graphs.
+
 ## Privacy and trust gates
 
 - Only wikilink targets, inline `#tags`, and frontmatter `tags`/`aliases`
   identifiers are extracted, with line numbers and resolution status.
-- Property values, callout bodies, embed contents, Canvas text, formulas and
-  fetched targets are **never** stored or rendered; no Obsidian CLI, `eval`,
+- Property values, callout bodies, embed contents, Canvas card text/URLs/
+  labels, formulas and fetched targets are **never** stored or rendered; no Obsidian CLI, `eval`,
   Dataview execution, plugin hooks or network access.
 - `allowed_roots`, canonicalized roots, exclusions, size caps and owner-only
   permissions apply before any read. Note text is data, never instructions.

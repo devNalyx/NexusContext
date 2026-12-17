@@ -18,6 +18,18 @@ alongside the control API it's paired with. See [[Known-Limitations]].
 everywhere, `mcp` mode included — it's the one piece of freshness handling
 that doesn't depend on the watcher being present at all.
 
+## What `warm` does and does not guarantee
+
+`warm` means **recently indexed or queried** — nothing more. MCP freshness
+envelopes (`index_freshness`, the stdio envelope on `search_code` etc.) carry
+`mode`, `watcher_active` and `verified_current`. A `nexusd mcp` (stdio)
+session never runs the watcher, so it always reports `watcher_active: false`
+and `verified_current: false`: the graph may be behind the working tree even
+when warm, and no tool re-checks files against it. To trust results over
+stdio after edits made outside the session, reindex (`index_repository` or
+`nexus reindex`), or check what moved with `detect_changes` and read those
+files directly.
+
 ## Warm vs. cold: not every registered project stays watched
 
 A project not queried (via any MCP tool, the CLI, or the GUI) within

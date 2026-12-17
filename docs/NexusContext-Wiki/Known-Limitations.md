@@ -112,7 +112,8 @@ built entirely on Unix domain sockets with no cross-platform abstraction
 (`crates/nexusd/src/control.rs`) — see [issue #16](https://github.com/devNalyx/NexusContext/issues/16)
 for the real blocker and what a future port would need. Every MCP tool
 works fully on Windows regardless; the only thing missing is the
-persistent background daemon that keeps a project warm automatically.
+persistent background daemon that keeps a project warm automatically (and
+"warm" never means verified-current — see below).
 
 ## Version control: git-only, but host-agnostic
 
@@ -135,6 +136,54 @@ tool. Every other tool (`search_graph`, `trace_call_path`, `get_file_context`,
 `get_architecture`, `detect_dead_code`, `search_code`, `index_repository`)
 works on any directory tree regardless of whether it's version-controlled
 at all.
+
+## Per-language call-graph coverage (incl. .NET)
+
+Call edges are syntactic, name-matched heuristics for every language except
+Rust after an opt-in `deep` reindex, and are reported per language as
+`call_edges` in the `coverage` envelope (see [[MCP-Tools]]). Every parsed
+language yields call edges (fixture-verified, see [[Language-Support]]), but:
+
+- C# method calls (including fluent/extension calls like
+  `builder.ConfigureSignals()`) are captured by method name; overloads,
+  extension namespaces and same-named methods are *not* distinguished, and a
+  name defined in two files resolves to neither.
+- C/C++: `static` (file-local) functions are not scoped, macros are calls to
+  nothing, and calls through function pointers are invisible.
+- F# curried applications count once; functions passed as values
+  (`xs |> List.map helper`) are not calls.
+
+Calls outside any function (C# top-level statements, module-level code,
+initializers) belong to a synthetic `<file scope>` caller (issue #140).
+There is **no C# or F# semantic provider**: Roslyn/FsAutoComplete need
+restore and design-time builds that run repository-controlled MSBuild logic,
+so pointing `[lsp] server_command` at them is unsupported (the enrichment
+pass only speaks to rust-analyzer). `trace_call_path` reports
+`semantic_coverage: degraded` in these cases; raising `limit`/`depth` cannot
+recover a missing edge. See ADR 0023.
+
+## MSBuild is read, not evaluated
+
+`[msbuild_index]` (on by default) records declared `ProjectReference`/
+`PackageReference` items only. No imports, `Directory.Build.*` inheritance,
+property expansion, globbing, conditions, restore or package lookup: `$(...)`
+targets and globs are recorded as `unevaluated_expression`/`wildcard`,
+conditional items get `*_CONDITIONAL` edges, `Update`/`Remove` are never
+dependencies, and transitive/package-implied references do not exist in the
+graph. Deployment manifests (Helm values, routes) are not linked to projects.
+
+## Canvas is structure only
+
+`.canvas` files (behind `[vault_index]`) contribute node ids/types, edges and
+file-card resolution only — no card text, URLs, labels or layout, and no
+full-text search over them. Native graph counts in a canvas are therefore not
+"imported content"; see [[Obsidian-Secondbrain]].
+
+## `warm` is not "in sync"
+
+Over stdio there is no watcher: freshness envelopes say `watcher_active:
+false` and `verified_current: false`. `warm` only means recently indexed. See
+[[Watcher-and-Freshness]].
 
 ## Config indexing is source-linked, not rendered
 

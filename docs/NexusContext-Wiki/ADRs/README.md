@@ -72,6 +72,7 @@ history stays legible.
 | [0020](0020-export-facts-as-okf.md) | Export curated facts as OKF v0.3 bundles, not a bespoke NC format | Accepted |
 | [0021](0021-vault-metadata-in-existing-sqlite-graph.md) | Store a narrow vault metadata subset in the existing SQLite graph | Accepted |
 | [0022](0022-user-level-secondbrain-adapter-and-explicit-fan-out.md) | Ship a user-level secondbrain skill with explicit source fan-out | Accepted |
+| [0023](0023-coverage-envelope-file-scope-and-declared-dotnet-vault-edges.md) | Report coverage explicitly; add file-scope callers and declared .NET/Canvas edges without evaluation | Accepted |
 
 ## Related
 

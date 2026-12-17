@@ -37,6 +37,43 @@ as before this existed). Full-text search via a parallel FTS5 table over
 indexed file content. A minimal Cypher-lite layer answers the `query_graph`
 tool's one supported pattern shape.
 
+Since v0.1.32 (issues #140-#144):
+
+- **`<file scope>`** — a synthetic `Function` node per file (qualified
+  `<path>::<file scope>`, line range `0-0`) that owns call sites outside every
+  function: C# top-level statements, Python/JS module code, initializers. It
+  is a caller only, never a callee, never dead code, and is skipped by LSP
+  enrichment and `detect_changes` overlap. C/C++ keep nearest-preceding
+  attribution because their tags cover only the declarator.
+- **`Project` / `Package`** nodes (qualified `project:<path>` and
+  `package:<lowercased id>`) from MSBuild files, with edges
+  `REFERENCES_PROJECT`, `REFERENCES_PROJECT_CONDITIONAL`,
+  `REFERENCES_PACKAGE`, `REFERENCES_PACKAGE_CONDITIONAL`. Every declared item
+  — including `Update`/`Remove` and unresolved targets, which create no edge —
+  is a row in **`msbuild_refs`** (`item_type`, `operation`, raw `target`,
+  `version`, raw unevaluated `condition`, `line`, `resolution`: `resolved`,
+  `package`, `not_a_dependency`, `missing_or_unindexed`, `out_of_root`,
+  `unevaluated_expression`, `wildcard`). No project-file content is stored
+  or full-text indexed.
+- **`CanvasNode`** nodes (qualified `canvas:<canvas path>#<canvas id>`;
+  name is the referenced path for file cards, otherwise `<type>:<id>`) with
+  `CANVAS_CONTAINS` (canvas file → node), `CANVAS_LINK` (canvas edge) and
+  `CANVAS_REFERS_TO` (file card → the existing indexed `File` node — the same
+  identity, never a duplicate). Card text, URLs, labels, colors and geometry
+  are never stored.
+- **`index_coverage`** — `(category, key, count, detail)` facts from the last
+  reindex: `language` (files parsed per language), `skipped_extension`
+  (files walked but not indexed, with reason `unsupported`,
+  `config_index_disabled`, `vault_index_disabled` or
+  `msbuild_index_disabled`) and `diagnostic` (content-free codes such as
+  `msbuild_malformed_xml`, `msbuild_reference_missing_or_unindexed`,
+  `canvas_duplicate_id`, `canvas_edge_dangling`,
+  `canvas_file_out_of_root`, with the file path). This backs the
+  `coverage` envelope in `get_architecture`/`trace_call_path`.
+
+Edge kinds are parsed exhaustively: an unknown `edges.kind` value is skipped,
+never read back as `CALLS`.
+
 An `embeddings` table existed here through v0.1.17, storing embedding
 vectors as plain BLOB rows for the now-removed optional semantic-search
 layer — see [[ADRs/README|ADR 0010]]. `GraphStore::open` drops that table
