@@ -632,7 +632,9 @@ fn projects_reindex(params: Value) -> Result<Value> {
         "config_files_excluded": stats.config_files_excluded,
         "config_files_skipped": stats.config_files_skipped,
         "nodes": stats.nodes,
-        "edges": stats.edges
+        "edges": stats.edges,
+        "files_by_language": stats.files_by_language,
+        "skipped_by_extension": crate::tools::skipped_by_extension_json(&stats.skipped_by_extension)
     }))
 }
 

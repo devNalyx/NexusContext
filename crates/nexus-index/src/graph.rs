@@ -9,6 +9,12 @@ pub struct GraphStore {
     conn: Connection,
 }
 
+/// Name of the synthetic per-file caller that owns call sites outside every
+/// function (issue #140). Never a callee, never reported as dead code, and
+/// stored with an empty (0, 0) line range so it overlaps no diff hunk or LSP
+/// position lookup.
+pub const FILE_SCOPE_NAME: &str = "<file scope>";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NodeKind {
     File,
@@ -376,6 +382,17 @@ impl GraphStore {
                 PRIMARY KEY (alias, file_id)
             );
             CREATE INDEX IF NOT EXISTS idx_vault_aliases_alias ON vault_aliases(alias);
+            -- Coverage/diagnostic facts from the last full reindex (issue
+            -- #141): per-language parsed file counts, unsupported-extension
+            -- counts, and per-file MSBuild/Canvas diagnostics. Bounded
+            -- identifiers only - never file content.
+            CREATE TABLE IF NOT EXISTS index_coverage (
+                category TEXT NOT NULL,
+                key      TEXT NOT NULL,
+                count    INTEGER NOT NULL DEFAULT 0,
+                detail   TEXT NOT NULL DEFAULT ''
+            );
+            CREATE INDEX IF NOT EXISTS idx_index_coverage_category ON index_coverage(category);
             ",
         )?;
         // Migration for existing databases created before the embeddings/
@@ -411,6 +428,35 @@ impl GraphStore {
 
     /// Removes a progress handler previously installed by
     /// `set_query_timeout`.
+    /// Records one coverage/diagnostic fact (issue #141). `count` aggregates
+    /// (files per language, files per unsupported extension); `detail` is a
+    /// bounded, content-free note such as a relative path or reason code.
+    pub fn record_coverage(
+        &self,
+        category: &str,
+        key: &str,
+        count: i64,
+        detail: &str,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO index_coverage (category, key, count, detail) VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![category, key, count, detail],
+        )?;
+        Ok(())
+    }
+
+    /// `(key, count, detail)` rows for one category, largest counts first.
+    pub fn coverage(&self, category: &str) -> Result<Vec<(String, i64, String)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT key, count, detail FROM index_coverage WHERE category = ?1
+             ORDER BY count DESC, key, detail",
+        )?;
+        let rows = stmt
+            .query_map([category], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
     pub fn clear_query_timeout(&self) {
         self.conn.progress_handler(0, None::<fn() -> bool>);
     }
@@ -425,6 +471,7 @@ impl GraphStore {
         // transient foreign-key violation mid-rebuild.
         self.conn.execute("DELETE FROM vault_links", [])?;
         self.conn.execute("DELETE FROM vault_aliases", [])?;
+        self.conn.execute("DELETE FROM index_coverage", [])?;
         self.conn.execute("DELETE FROM edges", [])?;
         self.conn.execute("DELETE FROM nodes", [])?;
         Ok(())
@@ -690,6 +737,15 @@ impl GraphStore {
         let rows = stmt.query_map([limit], |row| Ok((row.get(0)?, row.get(1)?)))?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
             .map_err(Into::into)
+    }
+
+    /// Number of edges of one kind (issue #141's semantic-coverage check).
+    pub fn edge_count(&self, kind: EdgeKind) -> Result<i64> {
+        Ok(self.conn.query_row(
+            "SELECT COUNT(*) FROM edges WHERE kind = ?1",
+            [kind.as_str()],
+            |r| r.get(0),
+        )?)
     }
 
     pub fn stats(&self) -> Result<(i64, i64)> {
@@ -1085,7 +1141,7 @@ impl GraphStore {
         let mut stmt = self.conn.prepare(
             "SELECT id, kind, name, qualified_name, file_path, start_line, end_line
              FROM nodes
-             WHERE kind = 'Function' AND name != 'main'
+             WHERE kind = 'Function' AND name != 'main' AND name != '<file scope>'
              AND id NOT IN (SELECT dst_id FROM edges WHERE kind IN ('CALLS', 'CALLS_RESOLVED'))
              AND (?1 = 0 OR file_path = ?2 OR file_path LIKE ?3 ESCAPE '\\')
              ORDER BY file_path, start_line",

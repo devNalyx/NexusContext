@@ -49,6 +49,79 @@ pub struct ArchitectureSummary {
     pub language_breakdown: Vec<(String, i64)>,
 }
 
+/// Machine-readable coverage envelope (issue #141): which languages were
+/// parsed, whether any semantic provider applied to them, what the walk
+/// skipped and why, and per-file MSBuild/Canvas diagnostics. Counts describe
+/// index volume only; they never claim call-graph completeness.
+pub fn coverage_report(repo_path: &Path) -> Result<serde_json::Value> {
+    let repo_path = canonicalize_and_authorize(repo_path)?;
+    let store = open_store(&repo_path)?;
+    coverage_for_store(&store)
+}
+
+/// Max skipped-extension / diagnostic rows returned; the remainder is counted.
+const COVERAGE_ROW_CAP: usize = 20;
+
+pub(crate) fn coverage_for_store(store: &GraphStore) -> Result<serde_json::Value> {
+    use serde_json::json;
+    let lsp_enabled = nexus_core::Config::load(&Paths::resolve().config_file())
+        .map(|c| c.lsp.enabled)
+        .unwrap_or(false);
+    let resolved_edges = store.edge_count(crate::graph::EdgeKind::CallsResolved)?;
+
+    let languages: Vec<_> = store
+        .coverage("language")?
+        .into_iter()
+        .map(|(name, files, _)| {
+            let provider = crate::Language::from_name(&name).and_then(|l| l.semantic_provider());
+            let (parser, semantic) = match (name.as_str(), provider) {
+                ("markdown", _) => ("markdown", "not_applicable"),
+                ("msbuild", _) => ("msbuild-static", "not_applicable"),
+                ("canvas", _) => ("canvas-json", "not_applicable"),
+                (_, None) => ("tree-sitter", "unavailable"),
+                (_, Some(_)) if resolved_edges > 0 => ("tree-sitter", "applied"),
+                (_, Some(_)) if lsp_enabled => ("tree-sitter", "enabled_not_applied"),
+                (_, Some(_)) => ("tree-sitter", "disabled"),
+            };
+            json!({
+                "language": name,
+                "files": files,
+                "parser": parser,
+                "semantic_provider": provider,
+                "semantic": semantic,
+            })
+        })
+        .collect();
+
+    let capped = |category: &str, label: &str| -> Result<(Vec<serde_json::Value>, usize)> {
+        let rows = store.coverage(category)?;
+        let omitted = rows.len().saturating_sub(COVERAGE_ROW_CAP);
+        let shown = rows
+            .into_iter()
+            .take(COVERAGE_ROW_CAP)
+            .map(|(key, count, detail)| json!({ label: key, "files": count, "reason": detail }))
+            .collect();
+        Ok((shown, omitted))
+    };
+    let (skipped, skipped_omitted) = capped("skipped_extension", "extension")?;
+    let mut diagnostics = store.coverage("diagnostic")?;
+    let diagnostics_total = diagnostics.len();
+    diagnostics.truncate(COVERAGE_ROW_CAP);
+    let diagnostics: Vec<_> = diagnostics
+        .into_iter()
+        .map(|(code, _, path)| json!({ "code": code, "file": path }))
+        .collect();
+
+    Ok(json!({
+        "languages": languages,
+        "skipped_extensions": skipped,
+        "skipped_extensions_omitted": skipped_omitted,
+        "diagnostics": diagnostics,
+        "diagnostics_total": diagnostics_total,
+        "note": "Call edges are syntactic, name-matched heuristics unless a language's `semantic` is `applied`. Index counts measure volume, not call-graph completeness; files under `skipped_extensions` are absent from every query.",
+    }))
+}
+
 pub fn get_architecture(repo_path: &Path) -> Result<ArchitectureSummary> {
     let repo_path = canonicalize_and_authorize(repo_path)?;
     let store = open_store(&repo_path)?;

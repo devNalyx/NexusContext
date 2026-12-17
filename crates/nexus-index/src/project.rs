@@ -512,8 +512,7 @@ pub fn import_project(repo_path: &Path) -> Result<IndexStats> {
         config_files_skipped: 0,
         nodes,
         edges,
-        lsp_enrichment: None,
-        superseded: false,
+        ..Default::default()
     })
 }
 
