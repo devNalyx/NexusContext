@@ -3155,3 +3155,79 @@ mod file_scope_attribution_tests {
         assert_eq!(store.coverage("skipped_extension").unwrap().len(), 1);
     }
 }
+
+/// Issue #142: F# is parsed with a project-owned tags query.
+#[cfg(test)]
+mod fsharp_tests {
+    use super::index_directory;
+    use crate::graph::{Direction, GraphStore, NodeKind, FILE_SCOPE_NAME};
+    use std::fs;
+
+    fn project(name: &str) -> (std::path::PathBuf, GraphStore) {
+        let dir = std::env::temp_dir().join(format!(
+            "nexus_index_fsharp_test_{name}_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let store = GraphStore::open(&dir.with_extension("graph.db")).unwrap();
+        (dir, store)
+    }
+
+    fn callers(store: &GraphStore, name: &str) -> Vec<String> {
+        let mut v: Vec<String> = store
+            .trace_calls(name, Direction::Inbound, 1)
+            .unwrap()
+            .into_iter()
+            .map(|t| t.node.name)
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn fsharp_functions_members_and_curried_calls_are_indexed() {
+        let (dir, store) = project("basic");
+        fs::write(
+            dir.join("Calc.fs"),
+            "module Calc\n\nlet helper x = x + 1\n\nlet add a b =\n    let r = helper a\n    r + b\n\ntype Svc() =\n    member this.Run(x) = add x 1\n\nadd 3 4 |> ignore\n",
+        )
+        .unwrap();
+        let stats = index_directory(&dir, &store).unwrap();
+        assert_eq!(stats.files_by_language.get("fsharp"), Some(&1));
+        // `add x 1` is app(app(add, x), 1): exactly one call edge, from Run.
+        assert_eq!(callers(&store, "helper"), vec!["add".to_string()]);
+        assert_eq!(
+            callers(&store, "add"),
+            vec![FILE_SCOPE_NAME.to_string(), "Run".to_string()]
+        );
+        let types: Vec<String> = store
+            .search_by_name("Svc", 10)
+            .unwrap()
+            .into_iter()
+            .filter(|n| n.kind == NodeKind::Type)
+            .map(|n| n.name)
+            .collect();
+        assert_eq!(types, vec!["Svc".to_string()]);
+    }
+
+    #[test]
+    fn signature_files_do_not_make_cross_file_calls_ambiguous() {
+        let (dir, store) = project("signature");
+        fs::write(dir.join("Lib.fs"), "module Lib\nlet compute x = x * 2\n").unwrap();
+        fs::write(
+            dir.join("Lib.fsi"),
+            "module Lib\nval compute : int -> int\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("App.fs"),
+            "module App\nlet run () = Lib.compute 21\n",
+        )
+        .unwrap();
+        index_directory(&dir, &store).unwrap();
+        // Qualified `Lib.compute` resolves by its last segment, and the
+        // `.fsi` declaration is not a competing Function node.
+        assert_eq!(callers(&store, "compute"), vec!["run".to_string()]);
+    }
+}
