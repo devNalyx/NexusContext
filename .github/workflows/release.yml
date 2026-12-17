@@ -171,6 +171,11 @@ jobs:
   # other creating/updating the same release.
   publish:
     needs: [linux, macos, windows]
+    # macOS is best-effort: GitHub's hosted macOS arm64 pool can fail to
+    # assign a runner at all ("not acquired by Runner of type hosted",
+    # v0.1.32), which says nothing about the code. Linux and Windows must
+    # succeed; a macOS failure or cancellation only drops its tarball.
+    if: ${{ !cancelled() && needs.linux.result == 'success' && needs.windows.result == 'success' }}
     runs-on: ubuntu-24.04
     # The default GITHUB_TOKEN is read-only for repo contents unless a job
     # explicitly asks for write access - without this, creating the release
@@ -189,6 +194,6 @@ jobs:
           body: |
             **Linux (x86_64, arm64)**: full parity - daemon (`mcp` + `serve`), CLI, systemd user unit. Interactive views are the OpenCode plugin panels (`nexus install opencode --global --yes`); the GTK GUI and GNOME extension were removed in v0.1.33. Choose `.deb`, `.rpm`, or the plain tarball depending on your distro.
 
-            **macOS (Apple Silicon)**: CLI + full daemon (`nexus`, `nexusd` - both `mcp` and `serve`/control API work, Unix domain sockets are native here). Intel Macs run this fine under Rosetta 2 - a native `x86_64` build was attempted for this release but dropped after GitHub's own Intel-macOS runner class never assigned a runner (~50+ min queued, zero assignment - a real capacity constraint on that runner class, not a workflow bug). Unsigned binaries will need `xattr -d com.apple.quarantine <binary>` or a right-click-Open the first time, since these aren't notarized.
+            **macOS (Apple Silicon)**: if no `nexuscontext-macos-aarch64.tar.gz` is attached, GitHub had no macOS runner for this release - build from source or use the previous release. CLI + full daemon (`nexus`, `nexusd` - both `mcp` and `serve`/control API work, Unix domain sockets are native here). Intel Macs run this fine under Rosetta 2 - a native `x86_64` build was attempted for this release but dropped after GitHub's own Intel-macOS runner class never assigned a runner (~50+ min queued, zero assignment - a real capacity constraint on that runner class, not a workflow bug). Unsigned binaries will need `xattr -d com.apple.quarantine <binary>` or a right-click-Open the first time, since these aren't notarized.
 
             **Windows (x86_64, arm64)**: `nexus` CLI + `nexusd mcp` only - every MCP tool works fully. `nexusd serve` (the control API behind the OpenCode panels, background watcher) isn't supported yet on Windows; running it prints a clear error instead of failing to start. See [issue #16](https://github.com/devNalyx/NexusContext/issues/16) for why, and what a future `serve` port would need.
