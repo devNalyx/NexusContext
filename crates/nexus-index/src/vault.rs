@@ -576,4 +576,101 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    fn names(store: &GraphStore, a: &str, edge: &str, b: &str, ret_a: bool) -> Vec<String> {
+        let mut v: Vec<String> = store
+            .match_pattern(a, edge, b, None, ret_a, 100)
+            .unwrap()
+            .into_iter()
+            // File nodes keep the platform separator (`Projects\\Api.md` on
+            // Windows); compare separator-neutral paths.
+            .map(|n| n.name.replace('\\', "/"))
+            .collect();
+        v.sort();
+        v
+    }
+
+    /// Issue #144: Canvas is ingested as metadata only, resolves file nodes
+    /// to the existing note identity, and never stores card text or URLs.
+    #[test]
+    fn canvas_is_ingested_metadata_only_and_resolves_to_existing_notes() {
+        let _env = FakeEnv::set("canvas");
+        enable_vault_index();
+        let dir = temp_vault("canvas");
+        write_note(&dir, "Projects/Api.md", "# Api\nSee [[Graph.canvas]].\n");
+        write_note(
+            &dir,
+            "Graph.canvas",
+            r#"{"nodes":[
+                {"id":"n1","type":"file","file":"Projects/Api.md","x":0,"y":0,"width":1,"height":1},
+                {"id":"n2","type":"text","text":"CANVAS-SECRET-BODY","x":0,"y":0,"width":1,"height":1},
+                {"id":"n3","type":"link","url":"https://private.example/x","x":0,"y":0,"width":1,"height":1},
+                {"id":"n4","type":"file","file":"Missing.md","x":0,"y":0,"width":1,"height":1},
+                {"id":"n5","type":"file","file":"../outside/Secret.md","x":0,"y":0,"width":1,"height":1}
+              ],
+              "edges":[{"id":"e1","fromNode":"n1","toNode":"n2","label":"EDGE-LABEL"},
+                       {"id":"e2","fromNode":"n1","toNode":"ghost"}]}"#,
+        );
+        let store = indexed_store(&dir);
+
+        assert_eq!(
+            names(&store, "CanvasNode", "CANVAS_LINK", "CanvasNode", false),
+            vec!["text:n2".to_string()]
+        );
+        // Same identity as the indexed note - no duplicate node.
+        assert_eq!(
+            names(&store, "CanvasNode", "CANVAS_REFERS_TO", "File", false),
+            vec!["Projects/Api.md".to_string()]
+        );
+        // A wikilink to the canvas file now resolves.
+        assert_eq!(
+            names(&store, "File", "LINKS_TO", "File", false),
+            vec!["Graph.canvas".to_string()]
+        );
+        // Canvas edges never appear as call edges.
+        assert!(store.all_call_edges().unwrap().is_empty());
+
+        let diags: Vec<String> = store
+            .coverage("diagnostic")
+            .unwrap()
+            .into_iter()
+            .map(|d| d.0)
+            .collect();
+        for code in [
+            "canvas_edge_dangling",
+            "canvas_file_missing_or_unindexed",
+            "canvas_file_out_of_root",
+        ] {
+            assert!(
+                diags.contains(&code.to_string()),
+                "missing {code}: {diags:?}"
+            );
+        }
+
+        // Nothing from bodies, URLs or labels is stored or searchable.
+        drop(store);
+        let mut db = Vec::new();
+        for name in ["graph.db", "graph.db-wal"] {
+            db.extend(std::fs::read(dir.join(name)).unwrap_or_default());
+        }
+        let db = String::from_utf8_lossy(&db);
+        for secret in ["CANVAS-SECRET-BODY", "private.example", "EDGE-LABEL"] {
+            assert!(!db.contains(secret), "{secret} reached graph.db");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn canvas_is_skipped_with_a_reason_when_vault_index_is_off() {
+        let _env = FakeEnv::set("canvas_off");
+        let dir = temp_vault("canvas_off");
+        write_note(&dir, "G.canvas", r#"{"nodes":[],"edges":[]}"#);
+        let store = GraphStore::open(&dir.with_extension("graph.db")).unwrap();
+        let stats = index_directory(&dir, &store).unwrap();
+        assert_eq!(
+            stats.skipped_by_extension,
+            vec![("canvas".to_string(), "vault_index_disabled".to_string(), 1)]
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

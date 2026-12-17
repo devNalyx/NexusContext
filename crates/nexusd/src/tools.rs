@@ -193,7 +193,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "trace_call_path",
-            "description": "BFS over the CALLS graph to find callers/callees of a function. Resolution is name-based, not import-aware - see README.md for per-language call-graph quality and resolution caveats. Each returned node carries `provenance`/`resolution`/`confidence` fields: `tree-sitter`/`name-match`/`heuristic` for a plain name-based CALLS edge, or `lsp`/`semantic-symbol`/`exact` where LSP enrichment (rust-analyzer) verified the reference. Response is capped; check `total_nodes` vs `shown` for truncation.",
+            "description": "BFS over the CALLS graph to find callers/callees of a function. Resolution is name-based, not import-aware - see README.md for per-language call-graph quality and resolution caveats. Each returned node carries `provenance`/`resolution`/`confidence` fields: `tree-sitter`/`name-match`/`heuristic` for a plain name-based CALLS edge, or `lsp`/`semantic-symbol`/`exact` where LSP enrichment (rust-analyzer) verified the reference. Response is capped: check `truncated`/`limit_clamped`. `coverage.semantic_coverage: degraded` means syntactic-only languages were touched, so an empty result is \"none found within supported coverage\", not \"no callers\". `<file scope>` = calls outside any function.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -830,6 +830,9 @@ fn traced_nodes_to_json(traced: &[index::TracedNode]) -> Value {
                 if let Value::Object(prov) = edge_kind_provenance(t.edge_kind) {
                     map.extend(prov);
                 }
+                if t.node.name == index::FILE_SCOPE_NAME {
+                    map.insert("synthetic".to_string(), json!("file_scope"));
+                }
             }
             obj
         })
@@ -891,8 +894,23 @@ fn index_repository(args: Value) -> Result<String> {
         "config_files_skipped": stats.config_files_skipped,
         "nodes": stats.nodes,
         "edges": stats.edges,
+        "files_by_language": stats.files_by_language,
+        "skipped_by_extension": skipped_by_extension_json(&stats.skipped_by_extension),
         "lsp_enrichment": stats.lsp_enrichment,
     }))?)
+}
+
+/// Top skipped extensions (issue #141) so an unsupported language is visible
+/// at index time instead of silently absent; remainder counted, not listed.
+pub(crate) fn skipped_by_extension_json(skipped: &[(String, String, usize)]) -> Value {
+    const CAP: usize = 20;
+    json!({
+        "top": skipped.iter().take(CAP)
+            .map(|(ext, reason, n)| json!({ "extension": ext, "reason": reason, "files": n }))
+            .collect::<Vec<_>>(),
+        "omitted_extensions": skipped.len().saturating_sub(CAP),
+        "total_files": skipped.iter().map(|(_, _, n)| n).sum::<usize>(),
+    })
 }
 
 fn delete_project(args: Value) -> Result<String> {
@@ -926,9 +944,10 @@ fn trace_call_path(args: Value) -> Result<String> {
         Some("inbound") => Direction::Inbound,
         _ => Direction::Outbound,
     };
-    let depth = clamp_depth(args.get("depth").and_then(|v| v.as_u64()).unwrap_or(3) as u32);
-    let limit =
-        clamp_limit(args.get("limit").and_then(|v| v.as_u64()).unwrap_or(100) as u32) as usize;
+    let requested_depth = args.get("depth").and_then(|v| v.as_u64()).unwrap_or(3);
+    let depth = clamp_depth(requested_depth.min(u32::MAX as u64) as u32);
+    let requested_limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(100);
+    let limit = clamp_limit(requested_limit.min(u32::MAX as u64) as u32) as usize;
 
     let store = index::open_store(&repo_path)?;
     let results = store.trace_calls(name, direction, depth)?;
@@ -937,11 +956,66 @@ fn trace_call_path(args: Value) -> Result<String> {
     // detect_dead_code, so the response stays honest about what's hidden.
     let total = results.len();
     let shown: Vec<_> = results.into_iter().take(limit).collect();
+    let coverage = trace_coverage_json(&repo_path, &store, name, &shown);
     Ok(serde_json::to_string_pretty(&json!({
         "total_nodes": total,
         "shown": shown.len(),
+        "truncated": total > shown.len(),
+        "requested_limit": requested_limit,
+        "applied_limit": limit,
+        "limit_clamped": requested_limit > limit as u64,
+        "requested_depth": requested_depth,
+        "applied_depth": depth,
+        "depth_clamped": requested_depth > depth as u64,
+        "coverage": coverage,
         "nodes": traced_nodes_to_json(&shown)
     }))?)
+}
+
+/// Issue #141: per-language call-edge coverage for the languages this trace
+/// touched (the queried symbol's own files plus every returned node), so an
+/// empty or short result reads as "none found within supported coverage",
+/// never "no callers exist".
+fn trace_coverage_json(
+    repo_path: &std::path::Path,
+    store: &index::GraphStore,
+    name: &str,
+    shown: &[index::TracedNode],
+) -> Value {
+    let mut files: Vec<String> = store
+        .search_by_name(name, 50)
+        .map(|nodes| {
+            nodes
+                .into_iter()
+                .filter(|n| n.name == name)
+                .map(|n| n.file_path)
+                .collect()
+        })
+        .unwrap_or_default();
+    files.extend(shown.iter().map(|t| t.node.file_path.clone()));
+    let mut touched: Vec<&'static str> = files
+        .iter()
+        .filter_map(|f| index::Language::from_path(std::path::Path::new(f)))
+        .map(|l| l.name())
+        .collect();
+    touched.sort_unstable();
+    touched.dedup();
+    let report = index::coverage_report(repo_path).unwrap_or(Value::Null);
+    let languages: Vec<Value> = report["languages"]
+        .as_array()
+        .map(|all| {
+            all.iter()
+                .filter(|l| touched.iter().any(|t| l["language"] == *t))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    let degraded = languages.iter().any(|l| l["semantic"] != "applied");
+    json!({
+        "languages": languages,
+        "semantic_coverage": if languages.is_empty() { "unknown" } else if degraded { "degraded" } else { "applied" },
+        "note": "Results are callers/callees found within supported coverage. `degraded` means at least one touched language uses syntactic, name-matched edges only (no semantic provider applied): fluent/extension calls, overloads and same-name methods can be missed or ambiguous, and raising limit/depth does not recover them. `<file scope>` nodes stand for calls outside any function (top-level statements, module code, initializers).",
+    })
 }
 
 fn get_file_context(args: Value) -> Result<String> {
@@ -1125,6 +1199,7 @@ fn index_freshness_json_from(
             "indexed": false,
             "mode": "stdio",
             "watcher_active": false,
+            "verified_current": false,
             "note": STDIO_NOTE,
         });
     };
@@ -1135,6 +1210,7 @@ fn index_freshness_json_from(
         "warm": entry.is_warm(now_unix, warm_window_secs),
         "mode": "stdio",
         "watcher_active": false,
+        "verified_current": false,
         "note": STDIO_NOTE,
     })
 }
@@ -1162,6 +1238,17 @@ fn architecture_summary_json(summary: &index::ArchitectureSummary) -> Value {
     })
 }
 
+/// Adds the issue #141 coverage envelope to an architecture response.
+fn with_coverage(mut value: Value, repo_path: &std::path::Path) -> Value {
+    if let Value::Object(ref mut map) = value {
+        map.insert(
+            "coverage".to_string(),
+            index::coverage_report(repo_path).unwrap_or(Value::Null),
+        );
+    }
+    value
+}
+
 fn get_architecture(args: Value) -> Result<String> {
     let repo_path = repo_path_arg(&args)?;
     let grouped = args
@@ -1186,12 +1273,15 @@ fn get_architecture(args: Value) -> Result<String> {
     let value = crate::cache::get_or_compute(&cache_key, last_indexed_unix(&repo_path), || {
         if !grouped {
             let summary = index::get_architecture(&repo_path)?;
-            return Ok(architecture_summary_json(&summary));
+            return Ok(with_coverage(
+                architecture_summary_json(&summary),
+                &repo_path,
+            ));
         }
 
         let depth = clamp_depth(args.get("depth").and_then(|v| v.as_u64()).unwrap_or(1) as u32);
         let (summary, groups) = index::get_architecture_grouped(&repo_path, depth as usize)?;
-        let mut value = architecture_summary_json(&summary);
+        let mut value = with_coverage(architecture_summary_json(&summary), &repo_path);
         if let Value::Object(ref mut map) = value {
             map.insert(
                 "grouped".to_string(),

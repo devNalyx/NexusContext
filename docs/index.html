@@ -515,8 +515,8 @@
   .trace-item p code { font-family: var(--mono); font-size: 0.9em; color: var(--paper); }
 
   /* ---- Language grid ---- */
-  /* 11 languages - a prime count, so no fixed column grid divides it
-     evenly. flex-wrap instead of grid: the last row just has fewer
+  /* 12 language chips - flex-wrap rather than a fixed column grid, so
+     the count can change without re-tuning columns: the last row just has fewer
      chips, rather than grid's phantom empty trailing cells. */
   .lang-grid {
     display: flex;
@@ -707,7 +707,7 @@
       <div class="card">
         <div class="node-mark"></div>
         <h3>A graph, not just vectors</h3>
-        <p>Tree-sitter parses 11 languages into a SQLite graph of functions, types, and call edges, resolved across file boundaries — plus full-text search over code, docs and opt-in YAML/JSON config, and dead-code detection on the same graph, no embeddings layer at all.</p>
+        <p>Tree-sitter parses 12 languages into a SQLite graph of functions, types, and call edges, resolved across file boundaries — plus full-text search over code, docs and opt-in YAML/JSON config, and dead-code detection on the same graph, no embeddings layer at all.</p>
       </div>
       <div class="card">
         <div class="node-mark"></div>
@@ -981,8 +981,8 @@
   <section id="languages">
     <div class="section-head">
       <div class="kicker">Parsing, honestly tiered</div>
-      <h2>11 languages — call-graph quality stated plainly, not smoothed over</h2>
-      <p>Definitions, types, and architecture summaries are solid for all 11. Full call-graph resolution depends on how complete each language's own tree-sitter tagging convention is, so it's shown, not hidden.</p>
+      <h2>12 languages — coverage reported per language, not smoothed over</h2>
+      <p>Definitions, types, architecture summaries and name-matched call graphs for all 12, plus static MSBuild project references. Every reindex reports per-language coverage, so what was and wasn't parsed is shown, not hidden.</p>
     </div>
     <div class="lang-grid">
       <div class="lang-chip"><div class="lang-name">Rust</div><div class="lang-tier">Full call graph</div><div class="lang-extra">+ LSP resolution</div></div>
@@ -992,14 +992,15 @@
       <div class="lang-chip"><div class="lang-name">Go</div><div class="lang-tier">Full call graph</div></div>
       <div class="lang-chip"><div class="lang-name">Java</div><div class="lang-tier">Full call graph</div></div>
       <div class="lang-chip"><div class="lang-name">Ruby</div><div class="lang-tier">Full call graph</div></div>
-      <div class="lang-chip partial"><div class="lang-name">C</div><div class="lang-tier">Structural only</div></div>
-      <div class="lang-chip partial"><div class="lang-name">C++</div><div class="lang-tier">Structural only</div></div>
-      <div class="lang-chip partial"><div class="lang-name">C#</div><div class="lang-tier">Structural only</div></div>
-      <div class="lang-chip partial"><div class="lang-name">PHP</div><div class="lang-tier">Structural only</div></div>
+      <div class="lang-chip"><div class="lang-name">C</div><div class="lang-tier">Full call graph</div></div>
+      <div class="lang-chip"><div class="lang-name">C++</div><div class="lang-tier">Full call graph</div></div>
+      <div class="lang-chip"><div class="lang-name">C#</div><div class="lang-tier">Full call graph</div></div>
+      <div class="lang-chip"><div class="lang-name">F#</div><div class="lang-tier">Full call graph</div></div>
+      <div class="lang-chip"><div class="lang-name">PHP</div><div class="lang-tier">Full call graph</div></div>
     </div>
     <div class="lang-legend">
       <span class="sw"><span class="dot full"></span> Full — functions, types, and call edges all resolve, verified against real multi-file projects</span>
-      <span class="sw"><span class="dot partial"></span> Structural only — functions and types are correct; call edges are incomplete or absent in that language's own tagging convention</span>
+      <span class="sw"><span class="dot partial"></span> Call edges are name-matched everywhere; only Rust adds opt-in LSP resolution</span>
     </div>
   </section>
 

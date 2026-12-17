@@ -6,8 +6,8 @@ pub mod stats;
 pub mod text;
 
 pub use config::{
-    Config, ConfigIndexConfig, LspConfig, SourceConfig, ToolsConfig, ToolsPreset, VaultIndexConfig,
-    WatcherConfig,
+    Config, ConfigIndexConfig, LspConfig, MsbuildIndexConfig, SourceConfig, ToolsConfig,
+    ToolsPreset, VaultIndexConfig, WatcherConfig,
 };
 pub use error::{Error, Result};
 pub use paths::{harden_dir_owner_only, project_hash, Paths};

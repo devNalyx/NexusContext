@@ -1,3 +1,4 @@
+pub mod canvas;
 pub mod cypher;
 pub mod docs;
 pub mod enrich;
@@ -5,6 +6,7 @@ pub mod graph;
 pub mod ingest;
 pub mod language;
 pub mod lsp;
+pub mod msbuild;
 pub mod obsidian;
 pub mod project;
 pub mod queries;
@@ -15,7 +17,7 @@ pub use cypher::run_query as run_cypher_query;
 pub use enrich::{enrich_with_lsp, EnrichmentReport};
 pub use graph::{
     CodeSearchHit, CrossGroupEdge, Direction, DirectoryGroup, EdgeKind, GraphStore,
-    GroupedArchitecture, NodeKind, NodeRecord, TracedNode, VaultLinkRecord,
+    GroupedArchitecture, NodeKind, NodeRecord, TracedNode, VaultLinkRecord, FILE_SCOPE_NAME,
 };
 pub use ingest::{
     content_signature, content_signature_with_config, estimate_watch_count, index_directory,
@@ -30,7 +32,7 @@ pub use project::{
     record_auto_reindex, touch_and_catchup, touch_queried, IndexingStatus,
 };
 pub use queries::{
-    call_graph_dot, detect_changes, detect_changes_blast_radius, detect_dead_code,
+    call_graph_dot, coverage_report, detect_changes, detect_changes_blast_radius, detect_dead_code,
     get_architecture, get_architecture_grouped, get_file_context, open_store, plan_query,
     search_code, search_code_detailed, search_code_detailed_at, ArchitectureSummary,
     BlastRadiusResult, QueryPlanResult, SearchCodeResult,

@@ -130,6 +130,7 @@ fn fence_lang(node: &NodeRecord) -> &'static str {
         Some(Language::C) => "c",
         Some(Language::Cpp) => "cpp",
         Some(Language::CSharp) => "csharp",
+        Some(Language::FSharp | Language::FSharpSignature) => "fsharp",
         Some(Language::Ruby) => "ruby",
         Some(Language::Php) => "php",
         None => "",

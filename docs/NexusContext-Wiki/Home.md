@@ -32,8 +32,8 @@ for the handful of decisions worth defending later.
 - [[Architecture]] — daemon/transport/component overview.
 - [[MCP-Tools]] — the full tool reference and the token-budget presets.
 - [[Indexing-Pipeline]] — tree-sitter parsing, call resolution, markdown docs.
-- [[Language-Support]] — which of the 11 languages get full call graphs vs.
-  structural-only.
+- [[Language-Support]] — the 12 languages, how each one's call edges are
+  extracted, and what name-based matching misses.
 - [[Watcher-and-Freshness]] — auto-sync, warm/cold projects, the inotify
   watch budget.
 - [[Storage-and-Data-Model]] — the SQLite graph, the registry, on-disk

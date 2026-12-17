@@ -1,4 +1,4 @@
-use crate::graph::{EdgeKind, GraphStore, NodeKind};
+use crate::graph::{EdgeKind, GraphStore, NodeKind, FILE_SCOPE_NAME};
 use crate::language::{self, Language};
 use crate::vault::normalized_path_key;
 use anyhow::{bail, Result};
@@ -58,6 +58,12 @@ pub struct IndexStats {
     pub config_files_skipped: usize,
     pub nodes: i64,
     pub edges: i64,
+    /// Parsed files per language name (`markdown` included), issue #141.
+    pub files_by_language: std::collections::BTreeMap<String, usize>,
+    /// Files the walk saw but did not index, as `(extension, reason, count)`
+    /// sorted by count descending. `reason` is `unsupported` (no parser) or
+    /// `config_index_disabled` (YAML/JSON while `[config_index]` is off).
+    pub skipped_by_extension: Vec<(String, String, usize)>,
     /// `None` for an ordinary reindex - LSP enrichment (issue #10) only
     /// ever runs on an explicit `deep` request, never the default path, so
     /// most reindexes never touch this. `Some` (even a `ran: false` one)
@@ -193,9 +199,17 @@ pub fn content_signature_with_config(root: &Path, config: &ConfigIndexConfig) ->
 
     // Toggling vault indexing changes what a reindex would store even when
     // no file changed, so fold the gate into the watcher's signature.
-    let vault_index_enabled = Config::load(&Paths::resolve().config_file())
+    let loaded_config = Config::load(&Paths::resolve().config_file()).ok();
+    let vault_index_enabled = loaded_config
+        .as_ref()
         .map(|loaded| loaded.vault_index.enabled)
         .unwrap_or(false);
+    // MSBuild project files (issue #143) are indexed by default, so their
+    // edits and the gate itself must reach the watcher's signature too.
+    let msbuild_index_enabled = loaded_config
+        .as_ref()
+        .map(|loaded| loaded.msbuild_index.enabled)
+        .unwrap_or(true);
 
     let config_matcher = build_config_matcher(config, root);
     let walker = WalkBuilder::new(root)
@@ -209,10 +223,11 @@ pub fn content_signature_with_config(root: &Path, config: &ConfigIndexConfig) ->
             continue;
         }
         let path = entry.path();
-        if Language::from_path(path).is_none()
-            && !is_markdown(path)
-            && !config_path_allowed(path, root, &config_matcher)
-        {
+        let indexable = Language::from_path(path).is_some()
+            || is_markdown(path)
+            || (msbuild_index_enabled && crate::msbuild::is_project_file(path))
+            || (vault_index_enabled && crate::canvas::is_canvas(path));
+        if !indexable && !config_path_allowed(path, root, &config_matcher) {
             continue;
         }
         let Ok(metadata) = std::fs::metadata(path) else {
@@ -232,6 +247,7 @@ pub fn content_signature_with_config(root: &Path, config: &ConfigIndexConfig) ->
     // Include the policy itself so changing include/exclude/metadata_only or
     // the vault gate is observable to the watcher even with no file edits.
     vault_index_enabled.hash(&mut hasher);
+    msbuild_index_enabled.hash(&mut hasher);
     config.enabled.hash(&mut hasher);
     config.metadata_only.hash(&mut hasher);
     config.include.hash(&mut hasher);
@@ -309,9 +325,20 @@ fn index_directory_inner(
     // every `index_directory*` caller) means a reindex triggered by the
     // watcher, the CLI or an MCP call all obey the same gate. A missing or
     // unreadable config fails closed: no vault metadata is extracted.
-    let vault_index_enabled = Config::load(&Paths::resolve().config_file())
+    let loaded_config = Config::load(&Paths::resolve().config_file()).ok();
+    let vault_index_enabled = loaded_config
+        .as_ref()
         .map(|loaded| loaded.vault_index.enabled)
         .unwrap_or(false);
+    // Issue #143: on by default - declared identifiers only, nothing
+    // evaluated, no file content stored.
+    let msbuild_index_enabled = loaded_config
+        .as_ref()
+        .map(|loaded| loaded.msbuild_index.enabled)
+        .unwrap_or(true);
+    let mut pending_msbuild: Vec<PendingMsbuildItem> = Vec::new();
+    let mut project_nodes: HashMap<String, i64> = HashMap::new();
+    let mut pending_canvas_refs: Vec<PendingCanvasRef> = Vec::new();
     let mut files_indexed = 0;
     let mut config_files_indexed = 0;
     let mut config_files_partial = 0;
@@ -320,6 +347,8 @@ fn index_directory_inner(
     let mut config_files_skipped = 0;
     let mut global_fn_registry: HashMap<String, Vec<i64>> = HashMap::new();
     let mut pending_calls: Vec<PendingCall> = Vec::new();
+    let mut files_by_language: std::collections::BTreeMap<String, usize> = Default::default();
+    let mut skipped: HashMap<(String, &'static str), usize> = HashMap::new();
     // `(alias, original_name)` pairs collected from every file's `pub use
     // ... as alias;` re-exports (see `extract_reexport_aliases` / issue
     // #67) - merged into `global_fn_registry` below only once every file's
@@ -356,10 +385,8 @@ fn index_directory_inner(
                 config_files_unsupported,
                 config_files_excluded,
                 config_files_skipped,
-                nodes: 0,
-                edges: 0,
-                lsp_enrichment: None,
                 superseded: true,
+                ..Default::default()
             });
         }
 
@@ -377,6 +404,13 @@ fn index_directory_inner(
             continue;
         }
 
+        let is_msbuild = msbuild_index_enabled && crate::msbuild::is_project_file(path);
+        let is_canvas = vault_index_enabled && crate::canvas::is_canvas(path);
+        let file_language = Language::from_path(path)
+            .map(|l| l.name())
+            .or_else(|| is_markdown(path).then_some("markdown"))
+            .or_else(|| is_msbuild.then_some("msbuild"))
+            .or_else(|| is_canvas.then_some("canvas"));
         let result = if let Some(language) = Language::from_path(path) {
             let tags_config = match tags_configs.entry(language) {
                 std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
@@ -405,7 +439,26 @@ fn index_directory_inner(
             }
         } else if is_markdown(path) {
             index_markdown_file(path, root, store, vault_index_enabled)
+        } else if is_msbuild {
+            index_msbuild_file(path, root, store, &mut pending_msbuild, &mut project_nodes)
+        } else if is_canvas {
+            index_canvas_file(path, root, store, &mut pending_canvas_refs)
         } else {
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.to_ascii_lowercase())
+                .unwrap_or_else(|| "<none>".to_string());
+            let reason = if is_config_extension(path) {
+                "config_index_disabled"
+            } else if crate::canvas::is_canvas(path) {
+                "vault_index_disabled"
+            } else if crate::msbuild::is_project_file(path) {
+                "msbuild_index_disabled"
+            } else {
+                "unsupported"
+            };
+            *skipped.entry((ext, reason)).or_default() += 1;
             continue;
         };
 
@@ -449,6 +502,9 @@ fn index_directory_inner(
                 tracing::warn!(file = %path.display(), error = %err, "failed to index file, skipping");
                 continue;
             }
+        }
+        if let Some(name) = file_language {
+            *files_by_language.entry(name.to_string()).or_default() += 1;
         }
         files_indexed += 1;
     }
@@ -514,9 +570,25 @@ fn index_directory_inner(
     }
 
     resolve_vault_links(store, &pending_vault_links)?;
+    resolve_msbuild_items(store, &pending_msbuild, &project_nodes)?;
+    resolve_canvas_refs(store, &pending_canvas_refs)?;
+
+    let mut skipped_by_extension: Vec<(String, String, usize)> = skipped
+        .into_iter()
+        .map(|((ext, reason), n)| (ext, reason.to_string(), n))
+        .collect();
+    skipped_by_extension.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+    for (name, n) in &files_by_language {
+        store.record_coverage("language", name, *n as i64, "")?;
+    }
+    for (ext, reason, n) in &skipped_by_extension {
+        store.record_coverage("skipped_extension", ext, *n as i64, reason)?;
+    }
 
     let (nodes, edges) = store.stats()?;
     Ok(IndexStats {
+        files_by_language,
+        skipped_by_extension,
         files_indexed,
         config_files_indexed,
         config_files_partial,
@@ -528,6 +600,289 @@ fn index_directory_inner(
         lsp_enrichment: None,
         superseded: false,
     })
+}
+
+/// A declared MSBuild item awaiting project-wide resolution (issue #143):
+/// a referenced project may be walked after the project that names it.
+struct PendingMsbuildItem {
+    src_id: i64,
+    project_rel_path: String,
+    item: crate::msbuild::DeclaredItem,
+}
+
+/// Indexes one MSBuild project file as a File node plus a Project node.
+/// File content is never stored or made full-text searchable: only declared
+/// item identifiers are recorded (in the resolution pass).
+fn index_msbuild_file(
+    path: &Path,
+    root: &Path,
+    store: &GraphStore,
+    pending: &mut Vec<PendingMsbuildItem>,
+    project_nodes: &mut HashMap<String, i64>,
+) -> Result<FileIndexResult> {
+    let source = read_source_capped(path)?;
+    let rel_path = path
+        .strip_prefix(root)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/");
+    let text = String::from_utf8_lossy(&source);
+    let line_count = text.lines().count().max(1) as u32;
+    let file_id = store.insert_node(NodeKind::File, &rel_path, &rel_path, &rel_path, 0, 0)?;
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&rel_path)
+        .to_string();
+    let project_id = store.insert_node(
+        NodeKind::Project,
+        &stem,
+        &format!("project:{rel_path}"),
+        &rel_path,
+        1,
+        line_count,
+    )?;
+    store.insert_edge(file_id, project_id, EdgeKind::Defines)?;
+    project_nodes.insert(rel_path.clone(), project_id);
+
+    match crate::msbuild::parse_items(&text) {
+        Ok(items) => pending.extend(items.into_iter().map(|item| PendingMsbuildItem {
+            src_id: project_id,
+            project_rel_path: rel_path.clone(),
+            item,
+        })),
+        Err(reason) => {
+            store.record_coverage("diagnostic", &format!("msbuild_{reason}"), 1, &rel_path)?;
+        }
+    }
+    Ok(FileIndexResult {
+        fn_nodes: Vec::new(),
+        pending_calls: Vec::new(),
+        reexport_aliases: Vec::new(),
+        vault_links: Vec::new(),
+    })
+}
+
+/// Records every declared item and emits edges only for `Include` items that
+/// resolve. `Update`/`Remove` modify an existing item and are never new
+/// dependencies; expressions, globs, out-of-root and missing targets are
+/// recorded with their reason and a diagnostic, never guessed.
+fn resolve_msbuild_items(
+    store: &GraphStore,
+    pending: &[PendingMsbuildItem],
+    project_nodes: &HashMap<String, i64>,
+) -> Result<()> {
+    use crate::msbuild::{resolve_project_target, ProjectTarget};
+    // MSBuild on Windows is case-insensitive about paths; fall back to a
+    // case-folded match only when the exact path is not indexed.
+    let folded: HashMap<String, i64> = project_nodes
+        .iter()
+        .map(|(p, id)| (p.to_lowercase(), *id))
+        .collect();
+    for p in pending {
+        let item = &p.item;
+        let conditional = item.condition.is_some();
+        let at = format!("{}:{}", p.project_rel_path, item.line);
+        let (dst, resolution, edge) = match item.item_type {
+            "ProjectReference" => {
+                let target = resolve_project_target(&p.project_rel_path, &item.value);
+                let dst = match &target {
+                    ProjectTarget::Path(rel) => project_nodes
+                        .get(rel)
+                        .or_else(|| folded.get(&rel.to_lowercase()))
+                        .copied(),
+                    _ => None,
+                };
+                let resolution = match (&target, dst) {
+                    (_, _) if item.operation != "include" => "not_a_dependency",
+                    (ProjectTarget::Path(_), Some(_)) => "resolved",
+                    (ProjectTarget::Path(_), None) => "missing_or_unindexed",
+                    (ProjectTarget::OutOfRoot, _) => "out_of_root",
+                    (ProjectTarget::UnevaluatedExpression, _) => "unevaluated_expression",
+                    (ProjectTarget::Wildcard, _) => "wildcard",
+                };
+                let edge = (resolution == "resolved").then_some(if conditional {
+                    EdgeKind::ReferencesProjectConditional
+                } else {
+                    EdgeKind::ReferencesProject
+                });
+                (dst, resolution, edge)
+            }
+            _ => {
+                if item.operation != "include" {
+                    (None, "not_a_dependency", None)
+                } else if item.value.contains("$(") || item.value.contains('*') {
+                    (None, "unevaluated_expression", None)
+                } else {
+                    let id = store.insert_node(
+                        NodeKind::Package,
+                        &item.value,
+                        &format!("package:{}", item.value.to_lowercase()),
+                        "",
+                        0,
+                        0,
+                    )?;
+                    let edge = if conditional {
+                        EdgeKind::ReferencesPackageConditional
+                    } else {
+                        EdgeKind::ReferencesPackage
+                    };
+                    (Some(id), "package", Some(edge))
+                }
+            }
+        };
+        if let (Some(dst_id), Some(kind)) = (dst, edge) {
+            if dst_id != p.src_id {
+                store.insert_edge(p.src_id, dst_id, kind)?;
+            }
+        }
+        if matches!(
+            resolution,
+            "missing_or_unindexed" | "out_of_root" | "unevaluated_expression" | "wildcard"
+        ) {
+            store.record_coverage(
+                "diagnostic",
+                &format!("msbuild_reference_{resolution}"),
+                1,
+                &at,
+            )?;
+        }
+        store.insert_msbuild_ref(
+            p.src_id,
+            dst,
+            item.item_type,
+            item.operation,
+            &item.value,
+            item.version.as_deref(),
+            item.condition.as_deref(),
+            item.line,
+            resolution,
+        )?;
+    }
+    Ok(())
+}
+
+/// A Canvas `file` node awaiting resolution against indexed files (#144).
+struct PendingCanvasRef {
+    canvas_node_id: i64,
+    canvas_rel_path: String,
+    target: String,
+}
+
+/// Indexes one `.canvas` file, metadata only (issue #144): a File node, one
+/// CanvasNode per canvas node (ids and types only - never text bodies, URLs
+/// or labels) and CANVAS_LINK edges. The file is not added to full-text
+/// search, so card text stays unsearchable exactly as before.
+fn index_canvas_file(
+    path: &Path,
+    root: &Path,
+    store: &GraphStore,
+    pending: &mut Vec<PendingCanvasRef>,
+) -> Result<FileIndexResult> {
+    let source = read_source_capped(path)?;
+    let rel_path = path
+        .strip_prefix(root)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/");
+    let file_id = store.insert_node(NodeKind::File, &rel_path, &rel_path, &rel_path, 0, 0)?;
+    let empty = FileIndexResult {
+        fn_nodes: Vec::new(),
+        pending_calls: Vec::new(),
+        reexport_aliases: Vec::new(),
+        vault_links: Vec::new(),
+    };
+    let doc = match crate::canvas::parse(&String::from_utf8_lossy(&source)) {
+        Ok(doc) => doc,
+        Err(reason) => {
+            store.record_coverage("diagnostic", reason, 1, &rel_path)?;
+            return Ok(empty);
+        }
+    };
+    for code in &doc.diagnostics {
+        store.record_coverage("diagnostic", code, 1, &rel_path)?;
+    }
+    let mut ids: HashMap<&str, i64> = HashMap::new();
+    for node in &doc.nodes {
+        let name = match &node.kind {
+            crate::canvas::CanvasNodeKind::File(target) => target.clone(),
+            other => format!("{}:{}", other.label(), node.id),
+        };
+        let id = store.insert_node(
+            NodeKind::CanvasNode,
+            &name,
+            &format!("canvas:{rel_path}#{}", node.id),
+            &rel_path,
+            0,
+            0,
+        )?;
+        store.insert_edge(file_id, id, EdgeKind::CanvasContains)?;
+        ids.insert(node.id.as_str(), id);
+        if let crate::canvas::CanvasNodeKind::File(target) = &node.kind {
+            pending.push(PendingCanvasRef {
+                canvas_node_id: id,
+                canvas_rel_path: rel_path.clone(),
+                target: target.clone(),
+            });
+        }
+    }
+    for edge in &doc.edges {
+        if let (Some(from), Some(to)) = (ids.get(edge.from.as_str()), ids.get(edge.to.as_str())) {
+            store.insert_edge(*from, *to, EdgeKind::CanvasLink)?;
+        }
+    }
+    Ok(empty)
+}
+
+/// Resolves Canvas file nodes to already-indexed File nodes by vault-relative
+/// path, so a note referenced from a canvas is the same identity, not a
+/// duplicate. Targets outside the root, or not indexed (missing, excluded,
+/// ignored), get a diagnostic and no edge; nothing is read to check them.
+fn resolve_canvas_refs(store: &GraphStore, pending: &[PendingCanvasRef]) -> Result<()> {
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let by_path: HashMap<String, i64> = store
+        .all_file_nodes()?
+        .into_iter()
+        .map(|f| (normalized_path_key(&f.file_path), f.id))
+        .collect();
+    for p in pending {
+        let raw = p.target.replace('\\', "/");
+        let escapes =
+            raw.starts_with('/') || raw.chars().nth(1) == Some(':') || raw.contains("://") || {
+                let mut depth: i32 = 0;
+                raw.split('/').any(|seg| {
+                    match seg {
+                        ".." => depth -= 1,
+                        "" | "." => {}
+                        _ => depth += 1,
+                    }
+                    depth < 0
+                })
+            };
+        if escapes {
+            store.record_coverage(
+                "diagnostic",
+                "canvas_file_out_of_root",
+                1,
+                &p.canvas_rel_path,
+            )?;
+            continue;
+        }
+        match by_path.get(&normalized_path_key(&raw)) {
+            Some(file_id) => {
+                store.insert_edge(p.canvas_node_id, *file_id, EdgeKind::CanvasRefersTo)?
+            }
+            None => store.record_coverage(
+                "diagnostic",
+                "canvas_file_missing_or_unindexed",
+                1,
+                &p.canvas_rel_path,
+            )?,
+        }
+    }
+    Ok(())
 }
 
 /// A wikilink awaiting project-wide resolution. Source node id is known
@@ -821,32 +1176,12 @@ fn index_file(
         store.insert_edge(file_id, id, EdgeKind::Defines)?;
     }
 
-    // Find which function contains each call site, by nearest-preceding-
-    // start rather than full range containment: some languages' tags.scm
-    // only tags the declarator/signature as the function's range, not the
-    // whole body (C/C++ do this - `@definition.function` sits on
-    // `function_declarator`, which ends before the body even starts), so a
-    // containment check against the definition's *end* would wrongly find
-    // no enclosing function for every call inside the body. The most
-    // recent function whose start precedes the call is right for ordinary,
-    // non-nested function bodies regardless of how wide the source
-    // grammar's tags.scm made the definition's own range - it only relies
-    // on the *start* position, which tags.scm gives reliably everywhere
-    // checked so far. Doesn't handle nested/closure calls precisely, same
-    // as the plain containment check didn't either.
-    let mut fn_nodes_by_start = fn_nodes.clone();
-    fn_nodes_by_start.sort_by_key(|(_, r, _)| r.start_point.row);
-
     // A single line this long is a strong minified/bundled-file signal
-    // regardless of extension, and it's exactly the case that breaks the
-    // nearest-preceding-start heuristic above: with (almost) every
-    // definition and every call landing on the same one or two rows, the
-    // `rfind` below stops discriminating between callers at all and
-    // silently attributes *every* call in the file to whichever function
-    // happens to sort last - wrong edges, not just noisy ones. Files like
-    // this can also inflate the tagger's function/call counts enough to
-    // make this loop itself expensive, so skipping it here is a cheap
-    // guard either way (see the #17 investigation).
+    // regardless of extension. Such files can inflate the tagger's
+    // function/call counts enough to make the per-call containment scan
+    // below expensive (functions x calls), and their edges are noise anyway,
+    // so call-site resolution is skipped for them (see the #17
+    // investigation).
     const MAX_LINE_LEN_FOR_CALL_RESOLUTION: usize = 2000;
     let max_line_len = lines.iter().map(|l| l.len()).max().unwrap_or(0);
 
@@ -858,15 +1193,43 @@ fn index_file(
             "line far exceeds source-code norms (likely minified/bundled) - skipping call-site resolution for this file"
         );
     } else {
+        // Issue #140: each call belongs to the innermost function whose
+        // byte range contains it. Every language's function tags now span
+        // the whole body (C/C++ via project-owned queries on
+        // `function_definition`, see `language.rs`), so this replaced the
+        // old "nearest preceding start" rule, which credited code after a
+        // function to that function. A call outside every function (C#
+        // top-level statements, Python `__main__` blocks, JS module code,
+        // initializers) goes to one synthetic per-file `<file scope>` caller
+        // instead of being dropped.
+        let mut file_scope_id: Option<i64> = None;
         for (callee_name, call_range) in extracted.calls {
-            let call_line = call_range.start_point.row;
-            let caller = fn_nodes_by_start
+            let innermost = fn_nodes
                 .iter()
-                .rfind(|(_, r, _)| r.start_point.row <= call_line);
-
-            if let Some((_, _, caller_id)) = caller {
-                pending_calls.push((*caller_id, callee_name));
-            }
+                .filter(|(_, r, _)| {
+                    r.start_byte <= call_range.start_byte && call_range.end_byte <= r.end_byte
+                })
+                .max_by_key(|(_, r, _)| r.start_byte);
+            let caller_id = match innermost {
+                Some((_, _, id)) => *id,
+                None => match file_scope_id {
+                    Some(id) => id,
+                    None => {
+                        let id = store.insert_node(
+                            NodeKind::Function,
+                            FILE_SCOPE_NAME,
+                            &format!("{rel_path}::{FILE_SCOPE_NAME}"),
+                            &rel_path,
+                            0,
+                            0,
+                        )?;
+                        store.insert_edge(file_id, id, EdgeKind::Defines)?;
+                        file_scope_id = Some(id);
+                        id
+                    }
+                },
+            };
+            pending_calls.push((caller_id, callee_name));
         }
     }
 
@@ -2945,5 +3308,435 @@ mod config_index_tests {
             );
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+/// Issue #140: calls outside every function were dropped (C# top-level
+/// statements, module-level code) or credited to the preceding function.
+#[cfg(test)]
+mod file_scope_attribution_tests {
+    use super::index_directory;
+    use crate::graph::{Direction, GraphStore, FILE_SCOPE_NAME};
+    use std::fs;
+
+    fn temp_project(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "nexus_index_file_scope_test_{name}_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn inbound(store: &GraphStore, name: &str) -> Vec<(String, String)> {
+        let mut v: Vec<_> = store
+            .trace_calls(name, Direction::Inbound, 1)
+            .unwrap()
+            .into_iter()
+            .map(|t| (t.node.name, t.node.file_path))
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn csharp_top_level_fluent_extension_call_is_attributed_to_file_scope() {
+        let dir = temp_project("csharp");
+        fs::write(
+            dir.join("HostSetup.cs"),
+            "public static class HostSetup\n{\n    public static WebApplicationBuilder ConfigureSignals(\n        this WebApplicationBuilder builder) => builder;\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("Program.cs"),
+            "var app = WebApplication.CreateBuilder(args)\n    .ConfigureSignals()\n    .Build();\napp.Run();\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("Helper.cs"),
+            "public class TestHelper\n{\n    public static void Make()\n    {\n        var b = WebApplication.CreateBuilder().ConfigureSignals();\n    }\n}\n",
+        )
+        .unwrap();
+        let store = GraphStore::open(&dir.join("graph.db")).unwrap();
+        index_directory(&dir, &store).unwrap();
+
+        assert_eq!(
+            inbound(&store, "ConfigureSignals"),
+            vec![
+                (FILE_SCOPE_NAME.to_string(), "Program.cs".to_string()),
+                ("Make".to_string(), "Helper.cs".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn call_after_a_function_is_not_credited_to_that_function() {
+        let dir = temp_project("python");
+        fs::write(
+            dir.join("app.py"),
+            "def helper():\n    return 1\n\ndef main():\n    return 2\n\nif __name__ == \"__main__\":\n    main()\n",
+        )
+        .unwrap();
+        let store = GraphStore::open(&dir.join("graph.db")).unwrap();
+        index_directory(&dir, &store).unwrap();
+
+        // Previously credited to `main` itself (nearest preceding start) and
+        // then discarded as a self-call, leaving `main` with no caller.
+        assert_eq!(
+            inbound(&store, "main"),
+            vec![(FILE_SCOPE_NAME.to_string(), "app.py".to_string())]
+        );
+        let dead: Vec<String> = store
+            .dead_functions(None)
+            .unwrap()
+            .into_iter()
+            .map(|f| f.name)
+            .collect();
+        assert_eq!(
+            dead,
+            vec!["helper".to_string()],
+            "file scope is never dead code"
+        );
+    }
+
+    #[test]
+    fn nested_call_goes_to_innermost_function() {
+        let dir = temp_project("nested");
+        fs::write(
+            dir.join("a.js"),
+            "function outer() {\n  function inner() {\n    target();\n  }\n  inner();\n}\nfunction target() {}\n",
+        )
+        .unwrap();
+        let store = GraphStore::open(&dir.join("graph.db")).unwrap();
+        index_directory(&dir, &store).unwrap();
+        assert_eq!(
+            inbound(&store, "target"),
+            vec![("inner".to_string(), "a.js".to_string())]
+        );
+    }
+
+    /// Issue #141: unsupported files are counted, not silently absent.
+    #[test]
+    fn coverage_records_languages_and_skipped_extensions() {
+        let dir = temp_project("coverage");
+        fs::write(dir.join("a.cs"), "class A { void M() {} }\n").unwrap();
+        fs::write(dir.join("notes.md"), "# Notes\n").unwrap();
+        fs::write(dir.join("logo.png"), [0u8, 1, 2]).unwrap();
+        fs::write(dir.join("other.png"), [0u8]).unwrap();
+        let store = GraphStore::open(&dir.with_extension("graph.db")).unwrap();
+        let stats = index_directory(&dir, &store).unwrap();
+
+        assert_eq!(stats.files_by_language.get("csharp"), Some(&1));
+        assert_eq!(stats.files_by_language.get("markdown"), Some(&1));
+        assert_eq!(
+            stats.skipped_by_extension,
+            vec![("png".to_string(), "unsupported".to_string(), 2)]
+        );
+        let langs: Vec<String> = store
+            .coverage("language")
+            .unwrap()
+            .into_iter()
+            .map(|r| r.0)
+            .collect();
+        assert_eq!(langs, vec!["csharp".to_string(), "markdown".to_string()]);
+        assert_eq!(store.coverage("skipped_extension").unwrap().len(), 1);
+    }
+}
+
+/// Issue #141: C, C++, C# and PHP call patterns that the bundled tags
+/// queries missed, verified per language.
+#[cfg(test)]
+mod call_pattern_tests {
+    use super::index_directory;
+    use crate::graph::{Direction, GraphStore};
+    use std::fs;
+
+    fn indexed(name: &str, files: &[(&str, &str)]) -> GraphStore {
+        let dir = std::env::temp_dir().join(format!(
+            "nexus_index_call_pattern_{name}_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        for (rel, body) in files {
+            fs::write(dir.join(rel), body).unwrap();
+        }
+        let store = GraphStore::open(&dir.with_extension("graph.db")).unwrap();
+        index_directory(&dir, &store).unwrap();
+        store
+    }
+
+    fn callers(store: &GraphStore, name: &str) -> Vec<String> {
+        let mut v: Vec<String> = store
+            .trace_calls(name, Direction::Inbound, 1)
+            .unwrap()
+            .into_iter()
+            .map(|t| t.node.name)
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn c_prototypes_do_not_compete_and_cross_file_calls_resolve() {
+        let store = indexed(
+            "c",
+            &[
+                ("a.h", "int callee(void);\n"),
+                (
+                    "a.c",
+                    "#include \"a.h\"\nint callee(void) {\n  return 1;\n}\n",
+                ),
+                (
+                    "b.c",
+                    "#include \"a.h\"\nint caller(void) {\n  return callee();\n}\n",
+                ),
+            ],
+        );
+        assert_eq!(callers(&store, "callee"), vec!["caller".to_string()]);
+        let defs = store.search_by_name("callee", 10).unwrap();
+        assert_eq!(
+            defs.len(),
+            1,
+            "a prototype must not be a Function node: {defs:?}"
+        );
+    }
+
+    #[test]
+    fn cpp_member_qualified_and_template_calls_resolve() {
+        let store = indexed(
+            "cpp",
+            &[(
+                "x.cpp",
+                "namespace ns { int util(int a) { return a; } }\ntemplate<typename T> T tmpl(T v) { return v; }\nclass Svc {\n public:\n  int run(int x) { return helper(x) + ns::util(x) + tmpl<int>(x); }\n  int helper(int x);\n};\nint Svc::helper(int x) { return x; }\nint drive() { Svc s; return s.run(1); }\n",
+            )],
+        );
+        for callee in ["util", "tmpl", "helper"] {
+            assert_eq!(callers(&store, callee), vec!["run".to_string()], "{callee}");
+        }
+        assert_eq!(callers(&store, "run"), vec!["drive".to_string()]);
+    }
+
+    #[test]
+    fn csharp_bare_and_generic_invocations_resolve() {
+        let store = indexed(
+            "csharp",
+            &[(
+                "k.cs",
+                "class K {\n  static int Helper() => 1;\n  static T Gen<T>(T v) => v;\n  int Run() { var a = Helper(); return this.Gen<int>(a) + Gen<int>(2); }\n}\n",
+            )],
+        );
+        assert_eq!(callers(&store, "Helper"), vec!["Run".to_string()]);
+        assert_eq!(callers(&store, "Gen"), vec!["Run".to_string()]);
+    }
+
+    #[test]
+    fn php_plain_function_calls_resolve() {
+        let store = indexed(
+            "php",
+            &[(
+                "c.php",
+                "<?php\nfunction pcallee() { return 1; }\nfunction pcaller() { return pcallee(); }\n",
+            )],
+        );
+        assert_eq!(callers(&store, "pcallee"), vec!["pcaller".to_string()]);
+    }
+}
+
+/// Issue #142: F# is parsed with a project-owned tags query.
+#[cfg(test)]
+mod fsharp_tests {
+    use super::index_directory;
+    use crate::graph::{Direction, GraphStore, NodeKind, FILE_SCOPE_NAME};
+    use std::fs;
+
+    fn project(name: &str) -> (std::path::PathBuf, GraphStore) {
+        let dir = std::env::temp_dir().join(format!(
+            "nexus_index_fsharp_test_{name}_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let store = GraphStore::open(&dir.with_extension("graph.db")).unwrap();
+        (dir, store)
+    }
+
+    fn callers(store: &GraphStore, name: &str) -> Vec<String> {
+        let mut v: Vec<String> = store
+            .trace_calls(name, Direction::Inbound, 1)
+            .unwrap()
+            .into_iter()
+            .map(|t| t.node.name)
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn fsharp_functions_members_and_curried_calls_are_indexed() {
+        let (dir, store) = project("basic");
+        fs::write(
+            dir.join("Calc.fs"),
+            "module Calc\n\nlet helper x = x + 1\n\nlet add a b =\n    let r = helper a\n    r + b\n\ntype Svc() =\n    member this.Run(x) = add x 1\n\nadd 3 4 |> ignore\n",
+        )
+        .unwrap();
+        let stats = index_directory(&dir, &store).unwrap();
+        assert_eq!(stats.files_by_language.get("fsharp"), Some(&1));
+        // `add x 1` is app(app(add, x), 1): exactly one call edge, from Run.
+        assert_eq!(callers(&store, "helper"), vec!["add".to_string()]);
+        assert_eq!(
+            callers(&store, "add"),
+            vec![FILE_SCOPE_NAME.to_string(), "Run".to_string()]
+        );
+        let types: Vec<String> = store
+            .search_by_name("Svc", 10)
+            .unwrap()
+            .into_iter()
+            .filter(|n| n.kind == NodeKind::Type)
+            .map(|n| n.name)
+            .collect();
+        assert_eq!(types, vec!["Svc".to_string()]);
+    }
+
+    #[test]
+    fn signature_files_do_not_make_cross_file_calls_ambiguous() {
+        let (dir, store) = project("signature");
+        fs::write(dir.join("Lib.fs"), "module Lib\nlet compute x = x * 2\n").unwrap();
+        fs::write(
+            dir.join("Lib.fsi"),
+            "module Lib\nval compute : int -> int\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("App.fs"),
+            "module App\nlet run () = Lib.compute 21\n",
+        )
+        .unwrap();
+        index_directory(&dir, &store).unwrap();
+        // Qualified `Lib.compute` resolves by its last segment, and the
+        // `.fsi` declaration is not a competing Function node.
+        assert_eq!(callers(&store, "compute"), vec!["run".to_string()]);
+    }
+}
+
+/// Issue #143: static MSBuild reading through the real ingest path.
+#[cfg(test)]
+mod msbuild_ingest_tests {
+    use super::index_directory;
+    use crate::graph::GraphStore;
+    use std::fs;
+
+    fn names(store: &GraphStore, a: &str, edge: &str, b: &str, ret_a: bool) -> Vec<String> {
+        let mut v: Vec<String> = store
+            .match_pattern(a, edge, b, None, ret_a, 100)
+            .unwrap()
+            .into_iter()
+            .map(|n| n.name)
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn mixed_csharp_fsharp_projects_get_declared_reference_edges() {
+        let _guard = crate::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev = std::env::var_os("NEXUS_CONFIG_DIR");
+        let base =
+            std::env::temp_dir().join(format!("nexus_msbuild_ingest_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let dir = base.join("repo");
+        fs::create_dir_all(base.join("config")).unwrap();
+        std::env::set_var("NEXUS_CONFIG_DIR", base.join("config"));
+        for (rel, body) in [
+            (
+                "src/App/App.csproj",
+                r#"<Project><ItemGroup>
+  <ProjectReference Include="..\Lib\Lib.fsproj" />
+  <ProjectReference Update="..\Util\Util.csproj" />
+  <ProjectReference Include="..\Gone\Gone.csproj" />
+  <PackageReference Include="Serilog" Version="3.1.1" />
+</ItemGroup>
+<ItemGroup Condition="'$(Configuration)'=='Debug'">
+  <ProjectReference Include="..\Util\Util.csproj" />
+</ItemGroup></Project>"#,
+            ),
+            (
+                "src/Lib/Lib.fsproj",
+                "<Project><ItemGroup><Compile Include=\"Calc.fs\" /></ItemGroup></Project>",
+            ),
+            ("src/Lib/Calc.fs", "module Calc\nlet add a b = a + b\n"),
+            ("src/Util/Util.csproj", "<Project><ItemGroup>"),
+        ] {
+            let p = dir.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, body).unwrap();
+        }
+        let store = GraphStore::open(&base.join("graph.db")).unwrap();
+        let stats = index_directory(&dir, &store).unwrap();
+        match prev {
+            Some(v) => std::env::set_var("NEXUS_CONFIG_DIR", v),
+            None => std::env::remove_var("NEXUS_CONFIG_DIR"),
+        }
+
+        assert_eq!(stats.files_by_language.get("msbuild"), Some(&3));
+        assert_eq!(stats.files_by_language.get("fsharp"), Some(&1));
+        assert_eq!(
+            names(&store, "Project", "REFERENCES_PROJECT", "Project", false),
+            vec!["Lib".to_string()]
+        );
+        assert_eq!(
+            names(
+                &store,
+                "Project",
+                "REFERENCES_PROJECT_CONDITIONAL",
+                "Project",
+                false
+            ),
+            vec!["Util".to_string()]
+        );
+        assert_eq!(
+            names(&store, "Project", "REFERENCES_PACKAGE", "Package", false),
+            vec!["Serilog".to_string()]
+        );
+
+        let refs = store.msbuild_refs(Some("src/App/App.csproj")).unwrap();
+        let summary: Vec<(String, String)> = refs
+            .iter()
+            .map(|r| (r.operation.clone(), r.resolution.clone()))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("include".to_string(), "resolved".to_string()),
+                ("update".to_string(), "not_a_dependency".to_string()),
+                ("include".to_string(), "missing_or_unindexed".to_string()),
+                ("include".to_string(), "package".to_string()),
+                ("include".to_string(), "resolved".to_string()),
+            ]
+        );
+        assert_eq!(refs[3].version.as_deref(), Some("3.1.1"));
+        assert_eq!(
+            refs[4].condition.as_deref(),
+            Some("'$(Configuration)'=='Debug'")
+        );
+
+        let diags: Vec<(String, String)> = store
+            .coverage("diagnostic")
+            .unwrap()
+            .into_iter()
+            .map(|d| (d.0, d.2))
+            .collect();
+        assert!(diags.contains(&(
+            "msbuild_malformed_xml".to_string(),
+            "src/Util/Util.csproj".to_string()
+        )));
+        assert!(diags.contains(&(
+            "msbuild_reference_missing_or_unindexed".to_string(),
+            "src/App/App.csproj:4".to_string()
+        )));
+        let _ = fs::remove_dir_all(&base);
     }
 }

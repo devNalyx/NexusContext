@@ -38,7 +38,14 @@ metadata_only = false    # true stores key paths/locations but no raw values
 [vault_index]
 enabled = false          # true extracts wikilink targets, inline #tags and
                          # frontmatter tags/aliases identifiers with line
-                         # numbers and resolution status only - no values
+                         # numbers and resolution status only - no values;
+                         # also gates metadata-only .canvas ingestion
+
+# Static MSBuild project-file reading (issue #143). On by default: only
+# ProjectReference/PackageReference identifiers, raw Condition text and line
+# numbers are stored. Nothing is evaluated, restored or executed.
+[msbuild_index]
+enabled = true
 
 # Human-registered external knowledge sources (issue #103). Normally written
 # by `nexus source add`, which canonicalizes root_path and indexes it at once.
@@ -53,6 +60,16 @@ enabled = true                       # default true
 ```
 
 ## Field-by-field
+
+- **`[msbuild_index].enabled`** — default `true`. Reads `.csproj`, `.fsproj`,
+  `.vbproj`, `.props` and `.targets` as XML (DTDs rejected) into
+  `Project`/`Package` nodes and declared-reference edges; see
+  [[Storage-and-Data-Model]]. No MSBuild evaluation, imports, property
+  expansion, globbing, restore or network. Set `false` to skip project files
+  (they are then reported as `msbuild_index_disabled` in coverage).
+- **`[vault_index].enabled`** also gates `.canvas` ingestion (metadata only —
+  see [[Obsidian-Secondbrain]]); with it off, canvases are reported as
+  `vault_index_disabled` rather than silently absent.
 
 - **`allowed_roots`** — empty (default) means unrestricted, matching the
   "useful with zero config" goal. An opt-in safety rail, not a default

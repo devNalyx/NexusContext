@@ -11,6 +11,7 @@ agent session does.
 ```bash
 nexus reindex /path/to/project              # build or rebuild the graph
 nexus reindex /path/to/project --deep       # + LSP-resolved-symbol enrichment (Rust, opt-in)
+# prints files per language and the top skipped (not indexed) extensions with a reason
 nexus search-graph SomeFunction --project /path/to/project
 nexus trace SomeFunction --project /path/to/project --direction inbound
 nexus architecture --project /path/to/project

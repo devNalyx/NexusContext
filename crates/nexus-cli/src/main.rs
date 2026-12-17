@@ -219,6 +219,24 @@ fn main() -> Result<()> {
                 stats.config_files_skipped
             );
             println!("nodes: {}, edges: {}", stats.nodes, stats.edges);
+            if !stats.files_by_language.is_empty() {
+                let langs: Vec<String> = stats
+                    .files_by_language
+                    .iter()
+                    .map(|(l, n)| format!("{l}={n}"))
+                    .collect();
+                println!("languages: {}", langs.join(" "));
+            }
+            if !stats.skipped_by_extension.is_empty() {
+                let top: Vec<String> = stats
+                    .skipped_by_extension
+                    .iter()
+                    .take(10)
+                    .map(|(ext, reason, n)| format!(".{ext}={n} ({reason})"))
+                    .collect();
+                let total: usize = stats.skipped_by_extension.iter().map(|s| s.2).sum();
+                println!("skipped (not indexed): {total} files - {}", top.join(", "));
+            }
             if let Some(report) = &stats.lsp_enrichment {
                 println!(
                     "lsp enrichment: ran={} functions_queried={} resolved_edges_added={} duration_ms={}{}",
@@ -256,8 +274,8 @@ fn main() -> Result<()> {
             let results = store.trace_calls(&name, direction.into(), depth)?;
             if results.is_empty() {
                 println!(
-                    "no {direction:?} calls found for '{name}' within depth {depth} \
-                     (resolution is name-based - an ambiguous same-named function across \
+                    "no {direction:?} calls found for '{name}' within depth {depth} and \
+                     supported coverage (resolution is name-based - an ambiguous same-named function across \
                      files won't resolve cross-file; see README)"
                 );
             }
@@ -268,6 +286,13 @@ fn main() -> Result<()> {
                 let (provenance, confidence) = match traced.edge_kind {
                     nexus_index::EdgeKind::CallsResolved => ("lsp", "exact"),
                     _ => ("tree-sitter", "heuristic"),
+                };
+                // Issue #140: calls outside any function (top-level
+                // statements, module code) are owned by a synthetic node.
+                let confidence = if traced.node.name == index::FILE_SCOPE_NAME {
+                    format!("{confidence}, file-scope")
+                } else {
+                    confidence.to_string()
                 };
                 println!(
                     "{:<9} {:<30} {}:{}-{}  [{provenance}, {confidence}]",

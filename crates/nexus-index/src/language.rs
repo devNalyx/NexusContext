@@ -58,6 +58,8 @@ pub enum Language {
     C,
     Cpp,
     CSharp,
+    FSharp,
+    FSharpSignature,
     Ruby,
     Php,
 }
@@ -75,6 +77,8 @@ impl Language {
             "c" | "h" => Some(Language::C),
             "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" => Some(Language::Cpp),
             "cs" => Some(Language::CSharp),
+            "fs" | "fsx" => Some(Language::FSharp),
+            "fsi" => Some(Language::FSharpSignature),
             "rb" => Some(Language::Ruby),
             "php" => Some(Language::Php),
             _ => None,
@@ -93,6 +97,8 @@ impl Language {
             Language::C => tree_sitter_c::LANGUAGE.into(),
             Language::Cpp => tree_sitter_cpp::LANGUAGE.into(),
             Language::CSharp => tree_sitter_c_sharp::LANGUAGE.into(),
+            Language::FSharp => tree_sitter_fsharp::LANGUAGE_FSHARP.into(),
+            Language::FSharpSignature => tree_sitter_fsharp::LANGUAGE_SIGNATURE.into(),
             Language::Ruby => tree_sitter_ruby::LANGUAGE.into(),
             Language::Php => tree_sitter_php::LANGUAGE_PHP.into(),
         }
@@ -121,11 +127,69 @@ impl Language {
             ),
             Language::Go => tree_sitter_go::TAGS_QUERY.to_string(),
             Language::Java => tree_sitter_java::TAGS_QUERY.to_string(),
-            Language::C => tree_sitter_c::TAGS_QUERY.to_string(),
-            Language::Cpp => tree_sitter_cpp::TAGS_QUERY.to_string(),
-            Language::CSharp => strip_bad_csharp_module_capture(tree_sitter_c_sharp::TAGS_QUERY),
+            Language::C => C_TAGS_QUERY.to_string(),
+            Language::Cpp => format!("{C_TAGS_QUERY}\n{CPP_EXTRA_TAGS_QUERY}"),
+            Language::CSharp => format!(
+                "{}\n{}",
+                strip_bad_csharp_module_capture(tree_sitter_c_sharp::TAGS_QUERY),
+                CSHARP_EXTRA_CALL_QUERY
+            ),
+            Language::FSharp => FSHARP_TAGS_QUERY.to_string(),
+            Language::FSharpSignature => FSHARP_SIGNATURE_TAGS_QUERY.to_string(),
             Language::Ruby => tree_sitter_ruby::TAGS_QUERY.to_string(),
-            Language::Php => tree_sitter_php::TAGS_QUERY.to_string(),
+            Language::Php => format!("{}\n{}", tree_sitter_php::TAGS_QUERY, PHP_EXTRA_CALL_QUERY),
+        }
+    }
+
+    /// Inverse of [`Language::name`].
+    pub fn from_name(name: &str) -> Option<Self> {
+        [
+            Language::Rust,
+            Language::Python,
+            Language::JavaScript,
+            Language::TypeScript,
+            Language::Tsx,
+            Language::Go,
+            Language::Java,
+            Language::C,
+            Language::Cpp,
+            Language::CSharp,
+            Language::FSharp,
+            Language::FSharpSignature,
+            Language::Ruby,
+            Language::Php,
+        ]
+        .into_iter()
+        .find(|l| l.name() == name)
+    }
+
+    /// Stable lowercase name used in coverage reports (issue #141).
+    pub fn name(&self) -> &'static str {
+        match self {
+            Language::Rust => "rust",
+            Language::Python => "python",
+            Language::JavaScript => "javascript",
+            Language::TypeScript => "typescript",
+            Language::Tsx => "tsx",
+            Language::Go => "go",
+            Language::Java => "java",
+            Language::C => "c",
+            Language::Cpp => "cpp",
+            Language::CSharp => "csharp",
+            Language::FSharp => "fsharp",
+            Language::FSharpSignature => "fsharp-signature",
+            Language::Ruby => "ruby",
+            Language::Php => "php",
+        }
+    }
+
+    /// The only semantic (resolved-symbol) provider this build can use for
+    /// the language, if any. Rust's is opt-in via `[lsp] enabled`; every
+    /// other language is syntactic, name-matched extraction only.
+    pub fn semantic_provider(&self) -> Option<&'static str> {
+        match self {
+            Language::Rust => Some("rust-analyzer"),
+            _ => None,
         }
     }
 
@@ -151,9 +215,189 @@ impl Language {
 /// `nexus_index::run_cypher_query`) as the call name, matching the
 /// unqualified-name convention every other call site in this graph already
 /// uses.
+/// Project-owned C query (issue #141). The bundled one tags
+/// `function_declarator`, which also matches every *prototype*: a header
+/// declaration plus its definition made two same-named Function nodes, so
+/// every cross-file call was ambiguous and resolved to nothing - and it had
+/// no call references at all. Here only `function_definition` (whole body)
+/// is a definition, so prototypes never compete and containment attribution
+/// works. Types are unchanged from the bundled query.
+const C_TAGS_QUERY: &str = r#"
+(struct_specifier name: (type_identifier) @name body:(_)) @definition.class
+(declaration type: (union_specifier name: (type_identifier) @name)) @definition.class
+(type_definition declarator: (type_identifier) @name) @definition.type
+(enum_specifier name: (type_identifier) @name) @definition.type
+
+(function_definition
+  declarator: (function_declarator declarator: (identifier) @name)) @definition.function
+(function_definition
+  declarator: (pointer_declarator
+    declarator: (function_declarator declarator: (identifier) @name))) @definition.function
+(function_definition
+  declarator: (pointer_declarator
+    declarator: (pointer_declarator
+      declarator: (function_declarator declarator: (identifier) @name)))) @definition.function
+
+(call_expression function: (identifier) @name) @reference.call
+"#;
+
+/// C++ additions on top of [`C_TAGS_QUERY`]: classes, in-class and
+/// out-of-line (`Ns::f`, `Class::m`) method definitions, and member,
+/// qualified and template calls, each named by its last segment.
+const CPP_EXTRA_TAGS_QUERY: &str = r#"
+(class_specifier name: (type_identifier) @name) @definition.class
+
+(function_definition
+  declarator: (function_declarator declarator: (field_identifier) @name)) @definition.method
+(function_definition
+  declarator: (function_declarator
+    declarator: (qualified_identifier name: (identifier) @name))) @definition.method
+(function_definition
+  declarator: (reference_declarator
+    (function_declarator declarator: [(identifier) (field_identifier)] @name))) @definition.function
+(function_definition
+  declarator: (pointer_declarator
+    declarator: (function_declarator declarator: (field_identifier) @name))) @definition.method
+
+(call_expression function: (field_expression field: (field_identifier) @name)) @reference.call
+(call_expression function: (qualified_identifier name: (identifier) @name)) @reference.call
+(call_expression function: (template_function name: (identifier) @name)) @reference.call
+"#;
+
+/// C# bundled tags capture only `obj.Method()`; bare `Method()` and generic
+/// `Method<T>()` / `obj.Method<T>()` invocations were invisible (issue #141).
+const CSHARP_EXTRA_CALL_QUERY: &str = r#"
+(invocation_expression function: (identifier) @name) @reference.send
+(invocation_expression function: (generic_name (identifier) @name)) @reference.send
+(invocation_expression
+  function: (member_access_expression name: (generic_name (identifier) @name))) @reference.send
+"#;
+
+/// PHP bundled tags match only qualified/variable function calls, so a plain
+/// `foo()` was missed (issue #141).
+const PHP_EXTRA_CALL_QUERY: &str = r#"
+(function_call_expression function: (name) @name) @reference.call
+"#;
+
 const RUST_SCOPED_CALL_QUERY: &str = "(call_expression
     function: (scoped_identifier
         name: (identifier) @name)) @reference.call";
+
+/// Project-owned F# tags query (issue #142). The grammar's bundled
+/// tags.scm tags each `let` function with the *enclosing file/module* as its
+/// range (its pattern alternation captures the container), which would make
+/// every function in a file "contain" every call, and it has no call
+/// references at all. Here the function range is the `function_or_value_defn`
+/// itself, so containment-based attribution (#140) works.
+///
+/// Calls: F# application is curried (`add 1 2` parses as
+/// `app(app(add, 1), 2)`), so only the innermost application whose first child
+/// is a plain or dotted identifier is tagged - one call per invocation, named
+/// by its last segment (`List.map` -> `map`), matching the unqualified-name
+/// convention used for every other language. Functions passed as values
+/// (`xs |> List.map helper`) are not call sites and are not tagged.
+const FSHARP_TAGS_QUERY: &str = r#"
+(function_or_value_defn
+  (function_declaration_left . (identifier) @name)) @definition.function
+
+(member_defn
+  (method_or_prop_defn
+    name: (property_or_ident
+      method: (identifier) @name))) @definition.method
+
+(member_defn
+  (method_or_prop_defn
+    name: (property_or_ident
+      . (identifier) @name .))) @definition.method
+
+(type_definition
+  [
+    (delegate_type_defn (type_name type_name: (_) @name))
+    (record_type_defn (type_name type_name: (_) @name))
+    (union_type_defn (type_name type_name: (_) @name))
+    (interface_type_defn (type_name type_name: (_) @name))
+    (anon_type_defn (type_name type_name: (_) @name))
+    (enum_type_defn (type_name type_name: (_) @name))
+    (type_abbrev_defn (type_name type_name: (_) @name))
+    (type_extension (type_name type_name: (_) @name))
+  ]) @definition.class
+
+(exception_definition exception_name: (_) @name) @definition.class
+
+(module_defn (identifier) @name) @definition.module
+
+(application_expression
+  . (long_identifier_or_op . (identifier) @name .)) @reference.call
+
+(application_expression
+  . (long_identifier_or_op (long_identifier (identifier) @name .))) @reference.call
+"#;
+
+/// `.fsi` signature files declare but never call. Adapted from the grammar's
+/// `fsharp_signature/queries/tags.scm` (tree-sitter-fsharp 0.3.13, MIT), which
+/// the crate does not export as a constant. Value and member declarations are
+/// re-tagged `@definition.signature` (ignored by `classify`): a signature
+/// `val add` must never become a second `add` Function node, or every
+/// cross-file call to the implementation would read as ambiguous and stay
+/// unresolved. Signatures contribute types and modules only.
+const FSHARP_SIGNATURE_TAGS_QUERY: &str = r#"
+; Tags for the fsharp_signature grammar (.fsi files). Derived from
+; queries/tags.scm; the expression layer does not exist here, so value/function
+; definitions are tagged via the signature-specific `value_definition` rule.
+
+(named_module
+  name: (_) @name) @definition.module
+
+(module_defn
+  (identifier) @name) @definition.module
+
+(namespace
+  name: (_) @name) @definition.module
+
+(type_definition
+  [
+    (delegate_type_defn
+      (type_name
+        type_name: (_) @name))
+    (record_type_defn
+      (type_name
+        type_name: (_) @name))
+    (union_type_defn
+      (type_name
+        type_name: (_) @name))
+    (interface_type_defn
+      (type_name
+        type_name: (_) @name))
+    (anon_type_defn
+      (type_name
+        type_name: (_) @name))
+    (enum_type_defn
+      (type_name
+        type_name: (_) @name))
+    (type_abbrev_defn
+      (type_name
+        type_name: (_) @name))
+    (type_extension
+      (type_name
+        type_name: (_) @name))
+    (type_declaration
+      (type_name
+        type_name: (_) @name))
+  ]) @definition.class
+
+(exception_definition
+  exception_name: (_) @name) @definition.class
+
+(value_definition
+  (value_declaration_left
+    . (identifier_pattern
+        (long_identifier_or_op
+          (_) @name)))) @definition.signature
+
+(member_defn
+  (member_signature
+    (identifier) @name)) @definition.signature
+"#;
 
 /// `tree-sitter-c-sharp` 0.23.5's bundled tags.scm (the latest published
 /// version - there's no newer one to pick up a fix) has one malformed
