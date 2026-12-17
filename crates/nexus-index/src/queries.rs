@@ -73,7 +73,16 @@ pub(crate) fn coverage_for_store(store: &GraphStore) -> Result<serde_json::Value
         .coverage("language")?
         .into_iter()
         .map(|(name, files, _)| {
-            let provider = crate::Language::from_name(&name).and_then(|l| l.semantic_provider());
+            let language = crate::Language::from_name(&name);
+            let provider = language.and_then(|l| l.semantic_provider());
+            // Every tree-sitter language now yields call edges (issue #141);
+            // signature files (`.fsi`) declare but never call.
+            let call_edges = match language {
+                None => "not_applicable",
+                Some(crate::Language::FSharpSignature) => "none",
+                Some(_) if provider.is_some() && resolved_edges > 0 => "syntactic+semantic",
+                Some(_) => "syntactic",
+            };
             let (parser, semantic) = match (name.as_str(), provider) {
                 ("markdown", _) => ("markdown", "not_applicable"),
                 ("msbuild", _) => ("msbuild-static", "not_applicable"),
@@ -89,6 +98,7 @@ pub(crate) fn coverage_for_store(store: &GraphStore) -> Result<serde_json::Value
                 "parser": parser,
                 "semantic_provider": provider,
                 "semantic": semantic,
+                "call_edges": call_edges,
             })
         })
         .collect();

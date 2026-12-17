@@ -127,13 +127,17 @@ impl Language {
             ),
             Language::Go => tree_sitter_go::TAGS_QUERY.to_string(),
             Language::Java => tree_sitter_java::TAGS_QUERY.to_string(),
-            Language::C => tree_sitter_c::TAGS_QUERY.to_string(),
-            Language::Cpp => tree_sitter_cpp::TAGS_QUERY.to_string(),
-            Language::CSharp => strip_bad_csharp_module_capture(tree_sitter_c_sharp::TAGS_QUERY),
+            Language::C => C_TAGS_QUERY.to_string(),
+            Language::Cpp => format!("{C_TAGS_QUERY}\n{CPP_EXTRA_TAGS_QUERY}"),
+            Language::CSharp => format!(
+                "{}\n{}",
+                strip_bad_csharp_module_capture(tree_sitter_c_sharp::TAGS_QUERY),
+                CSHARP_EXTRA_CALL_QUERY
+            ),
             Language::FSharp => FSHARP_TAGS_QUERY.to_string(),
             Language::FSharpSignature => FSHARP_SIGNATURE_TAGS_QUERY.to_string(),
             Language::Ruby => tree_sitter_ruby::TAGS_QUERY.to_string(),
-            Language::Php => tree_sitter_php::TAGS_QUERY.to_string(),
+            Language::Php => format!("{}\n{}", tree_sitter_php::TAGS_QUERY, PHP_EXTRA_CALL_QUERY),
         }
     }
 
@@ -189,13 +193,6 @@ impl Language {
         }
     }
 
-    /// True when this grammar's function/method tag range spans the whole
-    /// body, so a call site can be attributed by containment (issue #140).
-    /// C/C++ tag only the `function_declarator`, which ends before the body.
-    pub fn function_tags_cover_body(&self) -> bool {
-        !matches!(self, Language::C | Language::Cpp)
-    }
-
     pub fn build_tags_config(&self) -> Result<TagsConfiguration> {
         TagsConfiguration::new(self.ts_language(), &self.tags_query(), "")
             .map_err(|err| anyhow!("failed to build tags config for {self:?}: {err}"))
@@ -218,6 +215,70 @@ impl Language {
 /// `nexus_index::run_cypher_query`) as the call name, matching the
 /// unqualified-name convention every other call site in this graph already
 /// uses.
+/// Project-owned C query (issue #141). The bundled one tags
+/// `function_declarator`, which also matches every *prototype*: a header
+/// declaration plus its definition made two same-named Function nodes, so
+/// every cross-file call was ambiguous and resolved to nothing - and it had
+/// no call references at all. Here only `function_definition` (whole body)
+/// is a definition, so prototypes never compete and containment attribution
+/// works. Types are unchanged from the bundled query.
+const C_TAGS_QUERY: &str = r#"
+(struct_specifier name: (type_identifier) @name body:(_)) @definition.class
+(declaration type: (union_specifier name: (type_identifier) @name)) @definition.class
+(type_definition declarator: (type_identifier) @name) @definition.type
+(enum_specifier name: (type_identifier) @name) @definition.type
+
+(function_definition
+  declarator: (function_declarator declarator: (identifier) @name)) @definition.function
+(function_definition
+  declarator: (pointer_declarator
+    declarator: (function_declarator declarator: (identifier) @name))) @definition.function
+(function_definition
+  declarator: (pointer_declarator
+    declarator: (pointer_declarator
+      declarator: (function_declarator declarator: (identifier) @name)))) @definition.function
+
+(call_expression function: (identifier) @name) @reference.call
+"#;
+
+/// C++ additions on top of [`C_TAGS_QUERY`]: classes, in-class and
+/// out-of-line (`Ns::f`, `Class::m`) method definitions, and member,
+/// qualified and template calls, each named by its last segment.
+const CPP_EXTRA_TAGS_QUERY: &str = r#"
+(class_specifier name: (type_identifier) @name) @definition.class
+
+(function_definition
+  declarator: (function_declarator declarator: (field_identifier) @name)) @definition.method
+(function_definition
+  declarator: (function_declarator
+    declarator: (qualified_identifier name: (identifier) @name))) @definition.method
+(function_definition
+  declarator: (reference_declarator
+    (function_declarator declarator: [(identifier) (field_identifier)] @name))) @definition.function
+(function_definition
+  declarator: (pointer_declarator
+    declarator: (function_declarator declarator: (field_identifier) @name))) @definition.method
+
+(call_expression function: (field_expression field: (field_identifier) @name)) @reference.call
+(call_expression function: (qualified_identifier name: (identifier) @name)) @reference.call
+(call_expression function: (template_function name: (identifier) @name)) @reference.call
+"#;
+
+/// C# bundled tags capture only `obj.Method()`; bare `Method()` and generic
+/// `Method<T>()` / `obj.Method<T>()` invocations were invisible (issue #141).
+const CSHARP_EXTRA_CALL_QUERY: &str = r#"
+(invocation_expression function: (identifier) @name) @reference.send
+(invocation_expression function: (generic_name (identifier) @name)) @reference.send
+(invocation_expression
+  function: (member_access_expression name: (generic_name (identifier) @name))) @reference.send
+"#;
+
+/// PHP bundled tags match only qualified/variable function calls, so a plain
+/// `foo()` was missed (issue #141).
+const PHP_EXTRA_CALL_QUERY: &str = r#"
+(function_call_expression function: (name) @name) @reference.call
+"#;
+
 const RUST_SCOPED_CALL_QUERY: &str = "(call_expression
     function: (scoped_identifier
         name: (identifier) @name)) @reference.call";

@@ -424,7 +424,7 @@ fn index_directory_inner(
                     }
                 }
             };
-            index_file(path, language, tags_config, &mut tags_context, root, store)
+            index_file(path, tags_config, &mut tags_context, root, store)
         } else if is_config_candidate {
             match index_config_file(path, root, store, config) {
                 Ok((result, status)) => {
@@ -1124,7 +1124,6 @@ fn extract_reexport_aliases(text: &str) -> Vec<(String, String)> {
 
 fn index_file(
     path: &Path,
-    language: Language,
     config: &TagsConfiguration,
     tags_context: &mut TagsContext,
     root: &Path,
@@ -1177,32 +1176,12 @@ fn index_file(
         store.insert_edge(file_id, id, EdgeKind::Defines)?;
     }
 
-    // Find which function contains each call site, by nearest-preceding-
-    // start rather than full range containment: some languages' tags.scm
-    // only tags the declarator/signature as the function's range, not the
-    // whole body (C/C++ do this - `@definition.function` sits on
-    // `function_declarator`, which ends before the body even starts), so a
-    // containment check against the definition's *end* would wrongly find
-    // no enclosing function for every call inside the body. The most
-    // recent function whose start precedes the call is right for ordinary,
-    // non-nested function bodies regardless of how wide the source
-    // grammar's tags.scm made the definition's own range - it only relies
-    // on the *start* position, which tags.scm gives reliably everywhere
-    // checked so far. Doesn't handle nested/closure calls precisely, same
-    // as the plain containment check didn't either.
-    let mut fn_nodes_by_start = fn_nodes.clone();
-    fn_nodes_by_start.sort_by_key(|(_, r, _)| r.start_point.row);
-
     // A single line this long is a strong minified/bundled-file signal
-    // regardless of extension, and it's exactly the case that breaks the
-    // nearest-preceding-start heuristic above: with (almost) every
-    // definition and every call landing on the same one or two rows, the
-    // `rfind` below stops discriminating between callers at all and
-    // silently attributes *every* call in the file to whichever function
-    // happens to sort last - wrong edges, not just noisy ones. Files like
-    // this can also inflate the tagger's function/call counts enough to
-    // make this loop itself expensive, so skipping it here is a cheap
-    // guard either way (see the #17 investigation).
+    // regardless of extension. Such files can inflate the tagger's
+    // function/call counts enough to make the per-call containment scan
+    // below expensive (functions x calls), and their edges are noise anyway,
+    // so call-site resolution is skipped for them (see the #17
+    // investigation).
     const MAX_LINE_LEN_FOR_CALL_RESOLUTION: usize = 2000;
     let max_line_len = lines.iter().map(|l| l.len()).max().unwrap_or(0);
 
@@ -1214,52 +1193,43 @@ fn index_file(
             "line far exceeds source-code norms (likely minified/bundled) - skipping call-site resolution for this file"
         );
     } else {
-        // Issue #140. Grammars whose function tags cover the whole body get
-        // innermost-containment attribution; a call outside every function
-        // (C# top-level statements, Python `__main__` blocks, JS module code,
+        // Issue #140: each call belongs to the innermost function whose
+        // byte range contains it. Every language's function tags now span
+        // the whole body (C/C++ via project-owned queries on
+        // `function_definition`, see `language.rs`), so this replaced the
+        // old "nearest preceding start" rule, which credited code after a
+        // function to that function. A call outside every function (C#
+        // top-level statements, Python `__main__` blocks, JS module code,
         // initializers) goes to one synthetic per-file `<file scope>` caller
-        // instead of being dropped or credited to whichever function happened
-        // to precede it. C/C++ tag only the declarator, so they keep the
-        // nearest-preceding-start rule described above.
+        // instead of being dropped.
         let mut file_scope_id: Option<i64> = None;
         for (callee_name, call_range) in extracted.calls {
-            let caller_id = if language.function_tags_cover_body() {
-                let innermost = fn_nodes
-                    .iter()
-                    .filter(|(_, r, _)| {
-                        r.start_byte <= call_range.start_byte && call_range.end_byte <= r.end_byte
-                    })
-                    .max_by_key(|(_, r, _)| r.start_byte);
-                match innermost {
-                    Some((_, _, id)) => Some(*id),
-                    None => Some(match file_scope_id {
-                        Some(id) => id,
-                        None => {
-                            let id = store.insert_node(
-                                NodeKind::Function,
-                                FILE_SCOPE_NAME,
-                                &format!("{rel_path}::{FILE_SCOPE_NAME}"),
-                                &rel_path,
-                                0,
-                                0,
-                            )?;
-                            store.insert_edge(file_id, id, EdgeKind::Defines)?;
-                            file_scope_id = Some(id);
-                            id
-                        }
-                    }),
-                }
-            } else {
-                let call_line = call_range.start_point.row;
-                fn_nodes_by_start
-                    .iter()
-                    .rfind(|(_, r, _)| r.start_point.row <= call_line)
-                    .map(|(_, _, id)| *id)
+            let innermost = fn_nodes
+                .iter()
+                .filter(|(_, r, _)| {
+                    r.start_byte <= call_range.start_byte && call_range.end_byte <= r.end_byte
+                })
+                .max_by_key(|(_, r, _)| r.start_byte);
+            let caller_id = match innermost {
+                Some((_, _, id)) => *id,
+                None => match file_scope_id {
+                    Some(id) => id,
+                    None => {
+                        let id = store.insert_node(
+                            NodeKind::Function,
+                            FILE_SCOPE_NAME,
+                            &format!("{rel_path}::{FILE_SCOPE_NAME}"),
+                            &rel_path,
+                            0,
+                            0,
+                        )?;
+                        store.insert_edge(file_id, id, EdgeKind::Defines)?;
+                        file_scope_id = Some(id);
+                        id
+                    }
+                },
             };
-
-            if let Some(caller_id) = caller_id {
-                pending_calls.push((caller_id, callee_name));
-            }
+            pending_calls.push((caller_id, callee_name));
         }
     }
 
@@ -3471,6 +3441,106 @@ mod file_scope_attribution_tests {
             .collect();
         assert_eq!(langs, vec!["csharp".to_string(), "markdown".to_string()]);
         assert_eq!(store.coverage("skipped_extension").unwrap().len(), 1);
+    }
+}
+
+/// Issue #141: C, C++, C# and PHP call patterns that the bundled tags
+/// queries missed, verified per language.
+#[cfg(test)]
+mod call_pattern_tests {
+    use super::index_directory;
+    use crate::graph::{Direction, GraphStore};
+    use std::fs;
+
+    fn indexed(name: &str, files: &[(&str, &str)]) -> GraphStore {
+        let dir = std::env::temp_dir().join(format!(
+            "nexus_index_call_pattern_{name}_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        for (rel, body) in files {
+            fs::write(dir.join(rel), body).unwrap();
+        }
+        let store = GraphStore::open(&dir.with_extension("graph.db")).unwrap();
+        index_directory(&dir, &store).unwrap();
+        store
+    }
+
+    fn callers(store: &GraphStore, name: &str) -> Vec<String> {
+        let mut v: Vec<String> = store
+            .trace_calls(name, Direction::Inbound, 1)
+            .unwrap()
+            .into_iter()
+            .map(|t| t.node.name)
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn c_prototypes_do_not_compete_and_cross_file_calls_resolve() {
+        let store = indexed(
+            "c",
+            &[
+                ("a.h", "int callee(void);\n"),
+                (
+                    "a.c",
+                    "#include \"a.h\"\nint callee(void) {\n  return 1;\n}\n",
+                ),
+                (
+                    "b.c",
+                    "#include \"a.h\"\nint caller(void) {\n  return callee();\n}\n",
+                ),
+            ],
+        );
+        assert_eq!(callers(&store, "callee"), vec!["caller".to_string()]);
+        let defs = store.search_by_name("callee", 10).unwrap();
+        assert_eq!(
+            defs.len(),
+            1,
+            "a prototype must not be a Function node: {defs:?}"
+        );
+    }
+
+    #[test]
+    fn cpp_member_qualified_and_template_calls_resolve() {
+        let store = indexed(
+            "cpp",
+            &[(
+                "x.cpp",
+                "namespace ns { int util(int a) { return a; } }\ntemplate<typename T> T tmpl(T v) { return v; }\nclass Svc {\n public:\n  int run(int x) { return helper(x) + ns::util(x) + tmpl<int>(x); }\n  int helper(int x);\n};\nint Svc::helper(int x) { return x; }\nint drive() { Svc s; return s.run(1); }\n",
+            )],
+        );
+        for callee in ["util", "tmpl", "helper"] {
+            assert_eq!(callers(&store, callee), vec!["run".to_string()], "{callee}");
+        }
+        assert_eq!(callers(&store, "run"), vec!["drive".to_string()]);
+    }
+
+    #[test]
+    fn csharp_bare_and_generic_invocations_resolve() {
+        let store = indexed(
+            "csharp",
+            &[(
+                "k.cs",
+                "class K {\n  static int Helper() => 1;\n  static T Gen<T>(T v) => v;\n  int Run() { var a = Helper(); return this.Gen<int>(a) + Gen<int>(2); }\n}\n",
+            )],
+        );
+        assert_eq!(callers(&store, "Helper"), vec!["Run".to_string()]);
+        assert_eq!(callers(&store, "Gen"), vec!["Run".to_string()]);
+    }
+
+    #[test]
+    fn php_plain_function_calls_resolve() {
+        let store = indexed(
+            "php",
+            &[(
+                "c.php",
+                "<?php\nfunction pcallee() { return 1; }\nfunction pcaller() { return pcallee(); }\n",
+            )],
+        );
+        assert_eq!(callers(&store, "pcallee"), vec!["pcaller".to_string()]);
     }
 }
 
