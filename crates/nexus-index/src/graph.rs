@@ -29,6 +29,16 @@ pub enum NodeKind {
     /// names are prefixed `tag:` so a tag can never collide with a file or
     /// symbol of the same spelling.
     Tag,
+    /// An MSBuild project file (`.csproj`/`.fsproj`/`.vbproj`/`.props`/
+    /// `.targets`), qualified `project:<rel path>` (issue #143).
+    Project,
+    /// A NuGet package id named by a `PackageReference`, qualified
+    /// `package:<lowercased id>`. Identity only - never fetched or resolved.
+    Package,
+    /// A node of an Obsidian Canvas (issue #144): a file reference, text card
+    /// (id only, never its body), link card (marked external, never fetched)
+    /// or group. Qualified `canvas:<canvas path>#<canvas node id>`.
+    CanvasNode,
 }
 
 impl NodeKind {
@@ -39,6 +49,9 @@ impl NodeKind {
             NodeKind::Type => "Type",
             NodeKind::Section => "Section",
             NodeKind::Tag => "Tag",
+            NodeKind::Project => "Project",
+            NodeKind::Package => "Package",
+            NodeKind::CanvasNode => "CanvasNode",
         }
     }
 
@@ -48,6 +61,9 @@ impl NodeKind {
             "Function" => NodeKind::Function,
             "Section" => NodeKind::Section,
             "Tag" => NodeKind::Tag,
+            "Project" => NodeKind::Project,
+            "Package" => NodeKind::Package,
+            "CanvasNode" => NodeKind::CanvasNode,
             _ => NodeKind::Type,
         }
     }
@@ -79,6 +95,23 @@ pub enum EdgeKind {
     LinksTo,
     /// Note -> tag, from frontmatter or an inline `#tag`.
     Tagged,
+    /// Project -> project from an unconditional `ProjectReference Include`
+    /// (issue #143). Declared, statically read - never build-evaluated.
+    ReferencesProject,
+    /// Same, but the item (or an enclosing ItemGroup) carries a `Condition`
+    /// that static reading does not evaluate.
+    ReferencesProjectConditional,
+    /// Project -> package from a `PackageReference Include`.
+    ReferencesPackage,
+    /// Same, under an unevaluated `Condition`.
+    ReferencesPackageConditional,
+    /// Canvas file -> each of its canvas nodes (issue #144).
+    CanvasContains,
+    /// Directed canvas edge between two canvas nodes, kept distinct from
+    /// code and build edges.
+    CanvasLink,
+    /// Canvas file node -> the indexed note/file it references.
+    CanvasRefersTo,
 }
 
 impl EdgeKind {
@@ -90,16 +123,35 @@ impl EdgeKind {
             EdgeKind::CallsResolved => "CALLS_RESOLVED",
             EdgeKind::LinksTo => "LINKS_TO",
             EdgeKind::Tagged => "TAGGED",
+            EdgeKind::ReferencesProject => "REFERENCES_PROJECT",
+            EdgeKind::ReferencesProjectConditional => "REFERENCES_PROJECT_CONDITIONAL",
+            EdgeKind::ReferencesPackage => "REFERENCES_PACKAGE",
+            EdgeKind::ReferencesPackageConditional => "REFERENCES_PACKAGE_CONDITIONAL",
+            EdgeKind::CanvasContains => "CANVAS_CONTAINS",
+            EdgeKind::CanvasLink => "CANVAS_LINK",
+            EdgeKind::CanvasRefersTo => "CANVAS_REFERS_TO",
         }
     }
 
-    fn from_edges_kind_str(s: &str) -> Self {
-        match s {
+    /// Exhaustive inverse of `as_str` (issue #144): an unknown kind (e.g. a
+    /// row written by a newer build) is `None`, never silently read as `CALLS`.
+    fn from_edges_kind_str(s: &str) -> Option<Self> {
+        Some(match s {
+            "DEFINES" => EdgeKind::Defines,
+            "CALLS" => EdgeKind::Calls,
+            "CONTAINS" => EdgeKind::Contains,
             "CALLS_RESOLVED" => EdgeKind::CallsResolved,
             "LINKS_TO" => EdgeKind::LinksTo,
             "TAGGED" => EdgeKind::Tagged,
-            _ => EdgeKind::Calls,
-        }
+            "REFERENCES_PROJECT" => EdgeKind::ReferencesProject,
+            "REFERENCES_PROJECT_CONDITIONAL" => EdgeKind::ReferencesProjectConditional,
+            "REFERENCES_PACKAGE" => EdgeKind::ReferencesPackage,
+            "REFERENCES_PACKAGE_CONDITIONAL" => EdgeKind::ReferencesPackageConditional,
+            "CANVAS_CONTAINS" => EdgeKind::CanvasContains,
+            "CANVAS_LINK" => EdgeKind::CanvasLink,
+            "CANVAS_REFERS_TO" => EdgeKind::CanvasRefersTo,
+            _ => return None,
+        })
     }
 }
 
@@ -127,6 +179,30 @@ pub struct NodeRecord {
 pub struct TracedNode {
     pub node: NodeRecord,
     pub edge_kind: EdgeKind,
+}
+
+/// One declared MSBuild item as stored in `msbuild_refs` (issue #143).
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct MsbuildRefRecord {
+    /// Declaring project file (repo-relative).
+    pub project: String,
+    /// Resolved target project path, when the reference resolved to one.
+    pub resolved_path: Option<String>,
+    /// Resolved node name (project stem or package id).
+    pub resolved_name: Option<String>,
+    /// `ProjectReference` or `PackageReference`.
+    pub item_type: String,
+    /// `include`, `update` or `remove`.
+    pub operation: String,
+    /// Raw attribute value as written (never evaluated).
+    pub target: String,
+    pub version: Option<String>,
+    /// Raw `Condition` text from the item and enclosing groups, unevaluated.
+    pub condition: Option<String>,
+    pub line: u32,
+    /// `resolved`, `package`, `missing_or_unindexed`, `out_of_root`,
+    /// `unevaluated_expression`, `wildcard` or `not_a_dependency`.
+    pub resolution: String,
 }
 
 #[derive(Debug, Clone)]
@@ -386,6 +462,23 @@ impl GraphStore {
             -- #141): per-language parsed file counts, unsupported-extension
             -- counts, and per-file MSBuild/Canvas diagnostics. Bounded
             -- identifiers only - never file content.
+            -- Declared MSBuild items (issue #143), mirroring vault_links:
+            -- every ProjectReference/PackageReference is recorded, including
+            -- Update/Remove operations and unresolved targets that create no
+            -- edge. `condition` is the raw, unevaluated text.
+            CREATE TABLE IF NOT EXISTS msbuild_refs (
+                id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                src_id      INTEGER NOT NULL REFERENCES nodes(id),
+                dst_id      INTEGER REFERENCES nodes(id),
+                item_type   TEXT NOT NULL,
+                operation   TEXT NOT NULL,
+                target      TEXT NOT NULL,
+                version     TEXT,
+                condition   TEXT,
+                line        INTEGER NOT NULL,
+                resolution  TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_msbuild_refs_src ON msbuild_refs(src_id);
             CREATE TABLE IF NOT EXISTS index_coverage (
                 category TEXT NOT NULL,
                 key      TEXT NOT NULL,
@@ -428,6 +521,57 @@ impl GraphStore {
 
     /// Removes a progress handler previously installed by
     /// `set_query_timeout`.
+    /// Records one declared MSBuild item (issue #143); see `msbuild_refs`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_msbuild_ref(
+        &self,
+        src_id: i64,
+        dst_id: Option<i64>,
+        item_type: &str,
+        operation: &str,
+        target: &str,
+        version: Option<&str>,
+        condition: Option<&str>,
+        line: u32,
+        resolution: &str,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO msbuild_refs (src_id, dst_id, item_type, operation, target, version, condition, line, resolution)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            rusqlite::params![src_id, dst_id, item_type, operation, target, version, condition, line, resolution],
+        )?;
+        Ok(())
+    }
+
+    /// Declared MSBuild items, optionally only those of one project file.
+    pub fn msbuild_refs(&self, project_path: Option<&str>) -> Result<Vec<MsbuildRefRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT s.file_path, d.file_path, d.name, r.item_type, r.operation, r.target,
+                    r.version, r.condition, r.line, r.resolution
+             FROM msbuild_refs r JOIN nodes s ON s.id = r.src_id
+             LEFT JOIN nodes d ON d.id = r.dst_id
+             WHERE (?1 IS NULL OR s.file_path = ?1)
+             ORDER BY s.file_path, r.line",
+        )?;
+        let rows = stmt
+            .query_map([project_path], |r| {
+                Ok(MsbuildRefRecord {
+                    project: r.get(0)?,
+                    resolved_path: r.get::<_, Option<String>>(1)?.filter(|p| !p.is_empty()),
+                    resolved_name: r.get(2)?,
+                    item_type: r.get(3)?,
+                    operation: r.get(4)?,
+                    target: r.get(5)?,
+                    version: r.get(6)?,
+                    condition: r.get(7)?,
+                    line: r.get(8)?,
+                    resolution: r.get(9)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
     /// Records one coverage/diagnostic fact (issue #141). `count` aggregates
     /// (files per language, files per unsupported extension); `detail` is a
     /// bounded, content-free note such as a relative path or reason code.
@@ -472,6 +616,7 @@ impl GraphStore {
         self.conn.execute("DELETE FROM vault_links", [])?;
         self.conn.execute("DELETE FROM vault_aliases", [])?;
         self.conn.execute("DELETE FROM index_coverage", [])?;
+        self.conn.execute("DELETE FROM msbuild_refs", [])?;
         self.conn.execute("DELETE FROM edges", [])?;
         self.conn.execute("DELETE FROM nodes", [])?;
         Ok(())
@@ -1404,7 +1549,9 @@ impl GraphStore {
             let mut next_frontier = Vec::new();
             for row in rows {
                 let (neighbor, kind_str) = row?;
-                let kind = EdgeKind::from_edges_kind_str(&kind_str);
+                let Some(kind) = EdgeKind::from_edges_kind_str(&kind_str) else {
+                    continue;
+                };
                 if visited.insert(neighbor) {
                     next_frontier.push(neighbor);
                     result_ids.push(neighbor);
@@ -2106,5 +2253,34 @@ mod trace_calls_tests {
             .iter()
             .any(|e| e.from == "pkg/c" || e.to == "pkg/c");
         assert!(!touches_c, "pkg/c has no calls in or out");
+    }
+}
+
+#[cfg(test)]
+mod edge_kind_tests {
+    use super::EdgeKind::{self, *};
+
+    /// Issue #144: every EdgeKind must read back as itself; a new kind
+    /// forgotten in `from_edges_kind_str` must never be read as CALLS.
+    #[test]
+    fn every_edge_kind_round_trips() {
+        for kind in [
+            Defines,
+            Calls,
+            Contains,
+            CallsResolved,
+            LinksTo,
+            Tagged,
+            ReferencesProject,
+            ReferencesProjectConditional,
+            ReferencesPackage,
+            ReferencesPackageConditional,
+            CanvasContains,
+            CanvasLink,
+            CanvasRefersTo,
+        ] {
+            assert_eq!(EdgeKind::from_edges_kind_str(kind.as_str()), Some(kind));
+        }
+        assert_eq!(EdgeKind::from_edges_kind_str("SOMETHING_NEW"), None);
     }
 }

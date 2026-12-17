@@ -110,8 +110,11 @@ fn normalize_kind(raw: &str) -> Result<String> {
         "file" => Ok("File".to_string()),
         "section" => Ok("Section".to_string()),
         "tag" => Ok("Tag".to_string()),
+        "project" => Ok("Project".to_string()),
+        "package" => Ok("Package".to_string()),
+        "canvasnode" => Ok("CanvasNode".to_string()),
         other => {
-            bail!("unknown node kind '{other}' - expected Function, Type, File, Section or Tag")
+            bail!("unknown node kind '{other}' - expected Function, Type, File, Section, Tag, Project, Package or CanvasNode")
         }
     }
 }

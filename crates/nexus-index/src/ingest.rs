@@ -199,9 +199,17 @@ pub fn content_signature_with_config(root: &Path, config: &ConfigIndexConfig) ->
 
     // Toggling vault indexing changes what a reindex would store even when
     // no file changed, so fold the gate into the watcher's signature.
-    let vault_index_enabled = Config::load(&Paths::resolve().config_file())
+    let loaded_config = Config::load(&Paths::resolve().config_file()).ok();
+    let vault_index_enabled = loaded_config
+        .as_ref()
         .map(|loaded| loaded.vault_index.enabled)
         .unwrap_or(false);
+    // MSBuild project files (issue #143) are indexed by default, so their
+    // edits and the gate itself must reach the watcher's signature too.
+    let msbuild_index_enabled = loaded_config
+        .as_ref()
+        .map(|loaded| loaded.msbuild_index.enabled)
+        .unwrap_or(true);
 
     let config_matcher = build_config_matcher(config, root);
     let walker = WalkBuilder::new(root)
@@ -215,10 +223,11 @@ pub fn content_signature_with_config(root: &Path, config: &ConfigIndexConfig) ->
             continue;
         }
         let path = entry.path();
-        if Language::from_path(path).is_none()
-            && !is_markdown(path)
-            && !config_path_allowed(path, root, &config_matcher)
-        {
+        let indexable = Language::from_path(path).is_some()
+            || is_markdown(path)
+            || (msbuild_index_enabled && crate::msbuild::is_project_file(path))
+            || (vault_index_enabled && crate::canvas::is_canvas(path));
+        if !indexable && !config_path_allowed(path, root, &config_matcher) {
             continue;
         }
         let Ok(metadata) = std::fs::metadata(path) else {
@@ -238,6 +247,7 @@ pub fn content_signature_with_config(root: &Path, config: &ConfigIndexConfig) ->
     // Include the policy itself so changing include/exclude/metadata_only or
     // the vault gate is observable to the watcher even with no file edits.
     vault_index_enabled.hash(&mut hasher);
+    msbuild_index_enabled.hash(&mut hasher);
     config.enabled.hash(&mut hasher);
     config.metadata_only.hash(&mut hasher);
     config.include.hash(&mut hasher);
@@ -315,9 +325,20 @@ fn index_directory_inner(
     // every `index_directory*` caller) means a reindex triggered by the
     // watcher, the CLI or an MCP call all obey the same gate. A missing or
     // unreadable config fails closed: no vault metadata is extracted.
-    let vault_index_enabled = Config::load(&Paths::resolve().config_file())
+    let loaded_config = Config::load(&Paths::resolve().config_file()).ok();
+    let vault_index_enabled = loaded_config
+        .as_ref()
         .map(|loaded| loaded.vault_index.enabled)
         .unwrap_or(false);
+    // Issue #143: on by default - declared identifiers only, nothing
+    // evaluated, no file content stored.
+    let msbuild_index_enabled = loaded_config
+        .as_ref()
+        .map(|loaded| loaded.msbuild_index.enabled)
+        .unwrap_or(true);
+    let mut pending_msbuild: Vec<PendingMsbuildItem> = Vec::new();
+    let mut project_nodes: HashMap<String, i64> = HashMap::new();
+    let mut pending_canvas_refs: Vec<PendingCanvasRef> = Vec::new();
     let mut files_indexed = 0;
     let mut config_files_indexed = 0;
     let mut config_files_partial = 0;
@@ -383,9 +404,13 @@ fn index_directory_inner(
             continue;
         }
 
+        let is_msbuild = msbuild_index_enabled && crate::msbuild::is_project_file(path);
+        let is_canvas = vault_index_enabled && crate::canvas::is_canvas(path);
         let file_language = Language::from_path(path)
             .map(|l| l.name())
-            .or_else(|| is_markdown(path).then_some("markdown"));
+            .or_else(|| is_markdown(path).then_some("markdown"))
+            .or_else(|| is_msbuild.then_some("msbuild"))
+            .or_else(|| is_canvas.then_some("canvas"));
         let result = if let Some(language) = Language::from_path(path) {
             let tags_config = match tags_configs.entry(language) {
                 std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
@@ -414,6 +439,10 @@ fn index_directory_inner(
             }
         } else if is_markdown(path) {
             index_markdown_file(path, root, store, vault_index_enabled)
+        } else if is_msbuild {
+            index_msbuild_file(path, root, store, &mut pending_msbuild, &mut project_nodes)
+        } else if is_canvas {
+            index_canvas_file(path, root, store, &mut pending_canvas_refs)
         } else {
             let ext = path
                 .extension()
@@ -422,6 +451,10 @@ fn index_directory_inner(
                 .unwrap_or_else(|| "<none>".to_string());
             let reason = if is_config_extension(path) {
                 "config_index_disabled"
+            } else if crate::canvas::is_canvas(path) {
+                "vault_index_disabled"
+            } else if crate::msbuild::is_project_file(path) {
+                "msbuild_index_disabled"
             } else {
                 "unsupported"
             };
@@ -537,6 +570,8 @@ fn index_directory_inner(
     }
 
     resolve_vault_links(store, &pending_vault_links)?;
+    resolve_msbuild_items(store, &pending_msbuild, &project_nodes)?;
+    resolve_canvas_refs(store, &pending_canvas_refs)?;
 
     let mut skipped_by_extension: Vec<(String, String, usize)> = skipped
         .into_iter()
@@ -565,6 +600,289 @@ fn index_directory_inner(
         lsp_enrichment: None,
         superseded: false,
     })
+}
+
+/// A declared MSBuild item awaiting project-wide resolution (issue #143):
+/// a referenced project may be walked after the project that names it.
+struct PendingMsbuildItem {
+    src_id: i64,
+    project_rel_path: String,
+    item: crate::msbuild::DeclaredItem,
+}
+
+/// Indexes one MSBuild project file as a File node plus a Project node.
+/// File content is never stored or made full-text searchable: only declared
+/// item identifiers are recorded (in the resolution pass).
+fn index_msbuild_file(
+    path: &Path,
+    root: &Path,
+    store: &GraphStore,
+    pending: &mut Vec<PendingMsbuildItem>,
+    project_nodes: &mut HashMap<String, i64>,
+) -> Result<FileIndexResult> {
+    let source = read_source_capped(path)?;
+    let rel_path = path
+        .strip_prefix(root)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/");
+    let text = String::from_utf8_lossy(&source);
+    let line_count = text.lines().count().max(1) as u32;
+    let file_id = store.insert_node(NodeKind::File, &rel_path, &rel_path, &rel_path, 0, 0)?;
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&rel_path)
+        .to_string();
+    let project_id = store.insert_node(
+        NodeKind::Project,
+        &stem,
+        &format!("project:{rel_path}"),
+        &rel_path,
+        1,
+        line_count,
+    )?;
+    store.insert_edge(file_id, project_id, EdgeKind::Defines)?;
+    project_nodes.insert(rel_path.clone(), project_id);
+
+    match crate::msbuild::parse_items(&text) {
+        Ok(items) => pending.extend(items.into_iter().map(|item| PendingMsbuildItem {
+            src_id: project_id,
+            project_rel_path: rel_path.clone(),
+            item,
+        })),
+        Err(reason) => {
+            store.record_coverage("diagnostic", &format!("msbuild_{reason}"), 1, &rel_path)?;
+        }
+    }
+    Ok(FileIndexResult {
+        fn_nodes: Vec::new(),
+        pending_calls: Vec::new(),
+        reexport_aliases: Vec::new(),
+        vault_links: Vec::new(),
+    })
+}
+
+/// Records every declared item and emits edges only for `Include` items that
+/// resolve. `Update`/`Remove` modify an existing item and are never new
+/// dependencies; expressions, globs, out-of-root and missing targets are
+/// recorded with their reason and a diagnostic, never guessed.
+fn resolve_msbuild_items(
+    store: &GraphStore,
+    pending: &[PendingMsbuildItem],
+    project_nodes: &HashMap<String, i64>,
+) -> Result<()> {
+    use crate::msbuild::{resolve_project_target, ProjectTarget};
+    // MSBuild on Windows is case-insensitive about paths; fall back to a
+    // case-folded match only when the exact path is not indexed.
+    let folded: HashMap<String, i64> = project_nodes
+        .iter()
+        .map(|(p, id)| (p.to_lowercase(), *id))
+        .collect();
+    for p in pending {
+        let item = &p.item;
+        let conditional = item.condition.is_some();
+        let at = format!("{}:{}", p.project_rel_path, item.line);
+        let (dst, resolution, edge) = match item.item_type {
+            "ProjectReference" => {
+                let target = resolve_project_target(&p.project_rel_path, &item.value);
+                let dst = match &target {
+                    ProjectTarget::Path(rel) => project_nodes
+                        .get(rel)
+                        .or_else(|| folded.get(&rel.to_lowercase()))
+                        .copied(),
+                    _ => None,
+                };
+                let resolution = match (&target, dst) {
+                    (_, _) if item.operation != "include" => "not_a_dependency",
+                    (ProjectTarget::Path(_), Some(_)) => "resolved",
+                    (ProjectTarget::Path(_), None) => "missing_or_unindexed",
+                    (ProjectTarget::OutOfRoot, _) => "out_of_root",
+                    (ProjectTarget::UnevaluatedExpression, _) => "unevaluated_expression",
+                    (ProjectTarget::Wildcard, _) => "wildcard",
+                };
+                let edge = (resolution == "resolved").then_some(if conditional {
+                    EdgeKind::ReferencesProjectConditional
+                } else {
+                    EdgeKind::ReferencesProject
+                });
+                (dst, resolution, edge)
+            }
+            _ => {
+                if item.operation != "include" {
+                    (None, "not_a_dependency", None)
+                } else if item.value.contains("$(") || item.value.contains('*') {
+                    (None, "unevaluated_expression", None)
+                } else {
+                    let id = store.insert_node(
+                        NodeKind::Package,
+                        &item.value,
+                        &format!("package:{}", item.value.to_lowercase()),
+                        "",
+                        0,
+                        0,
+                    )?;
+                    let edge = if conditional {
+                        EdgeKind::ReferencesPackageConditional
+                    } else {
+                        EdgeKind::ReferencesPackage
+                    };
+                    (Some(id), "package", Some(edge))
+                }
+            }
+        };
+        if let (Some(dst_id), Some(kind)) = (dst, edge) {
+            if dst_id != p.src_id {
+                store.insert_edge(p.src_id, dst_id, kind)?;
+            }
+        }
+        if matches!(
+            resolution,
+            "missing_or_unindexed" | "out_of_root" | "unevaluated_expression" | "wildcard"
+        ) {
+            store.record_coverage(
+                "diagnostic",
+                &format!("msbuild_reference_{resolution}"),
+                1,
+                &at,
+            )?;
+        }
+        store.insert_msbuild_ref(
+            p.src_id,
+            dst,
+            item.item_type,
+            item.operation,
+            &item.value,
+            item.version.as_deref(),
+            item.condition.as_deref(),
+            item.line,
+            resolution,
+        )?;
+    }
+    Ok(())
+}
+
+/// A Canvas `file` node awaiting resolution against indexed files (#144).
+struct PendingCanvasRef {
+    canvas_node_id: i64,
+    canvas_rel_path: String,
+    target: String,
+}
+
+/// Indexes one `.canvas` file, metadata only (issue #144): a File node, one
+/// CanvasNode per canvas node (ids and types only - never text bodies, URLs
+/// or labels) and CANVAS_LINK edges. The file is not added to full-text
+/// search, so card text stays unsearchable exactly as before.
+fn index_canvas_file(
+    path: &Path,
+    root: &Path,
+    store: &GraphStore,
+    pending: &mut Vec<PendingCanvasRef>,
+) -> Result<FileIndexResult> {
+    let source = read_source_capped(path)?;
+    let rel_path = path
+        .strip_prefix(root)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/");
+    let file_id = store.insert_node(NodeKind::File, &rel_path, &rel_path, &rel_path, 0, 0)?;
+    let empty = FileIndexResult {
+        fn_nodes: Vec::new(),
+        pending_calls: Vec::new(),
+        reexport_aliases: Vec::new(),
+        vault_links: Vec::new(),
+    };
+    let doc = match crate::canvas::parse(&String::from_utf8_lossy(&source)) {
+        Ok(doc) => doc,
+        Err(reason) => {
+            store.record_coverage("diagnostic", reason, 1, &rel_path)?;
+            return Ok(empty);
+        }
+    };
+    for code in &doc.diagnostics {
+        store.record_coverage("diagnostic", code, 1, &rel_path)?;
+    }
+    let mut ids: HashMap<&str, i64> = HashMap::new();
+    for node in &doc.nodes {
+        let name = match &node.kind {
+            crate::canvas::CanvasNodeKind::File(target) => target.clone(),
+            other => format!("{}:{}", other.label(), node.id),
+        };
+        let id = store.insert_node(
+            NodeKind::CanvasNode,
+            &name,
+            &format!("canvas:{rel_path}#{}", node.id),
+            &rel_path,
+            0,
+            0,
+        )?;
+        store.insert_edge(file_id, id, EdgeKind::CanvasContains)?;
+        ids.insert(node.id.as_str(), id);
+        if let crate::canvas::CanvasNodeKind::File(target) = &node.kind {
+            pending.push(PendingCanvasRef {
+                canvas_node_id: id,
+                canvas_rel_path: rel_path.clone(),
+                target: target.clone(),
+            });
+        }
+    }
+    for edge in &doc.edges {
+        if let (Some(from), Some(to)) = (ids.get(edge.from.as_str()), ids.get(edge.to.as_str())) {
+            store.insert_edge(*from, *to, EdgeKind::CanvasLink)?;
+        }
+    }
+    Ok(empty)
+}
+
+/// Resolves Canvas file nodes to already-indexed File nodes by vault-relative
+/// path, so a note referenced from a canvas is the same identity, not a
+/// duplicate. Targets outside the root, or not indexed (missing, excluded,
+/// ignored), get a diagnostic and no edge; nothing is read to check them.
+fn resolve_canvas_refs(store: &GraphStore, pending: &[PendingCanvasRef]) -> Result<()> {
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let by_path: HashMap<String, i64> = store
+        .all_file_nodes()?
+        .into_iter()
+        .map(|f| (normalized_path_key(&f.file_path), f.id))
+        .collect();
+    for p in pending {
+        let raw = p.target.replace('\\', "/");
+        let escapes =
+            raw.starts_with('/') || raw.chars().nth(1) == Some(':') || raw.contains("://") || {
+                let mut depth: i32 = 0;
+                raw.split('/').any(|seg| {
+                    match seg {
+                        ".." => depth -= 1,
+                        "" | "." => {}
+                        _ => depth += 1,
+                    }
+                    depth < 0
+                })
+            };
+        if escapes {
+            store.record_coverage(
+                "diagnostic",
+                "canvas_file_out_of_root",
+                1,
+                &p.canvas_rel_path,
+            )?;
+            continue;
+        }
+        match by_path.get(&normalized_path_key(&raw)) {
+            Some(file_id) => {
+                store.insert_edge(p.canvas_node_id, *file_id, EdgeKind::CanvasRefersTo)?
+            }
+            None => store.record_coverage(
+                "diagnostic",
+                "canvas_file_missing_or_unindexed",
+                1,
+                &p.canvas_rel_path,
+            )?,
+        }
+    }
+    Ok(())
 }
 
 /// A wikilink awaiting project-wide resolution. Source node id is known
@@ -3229,5 +3547,126 @@ mod fsharp_tests {
         // Qualified `Lib.compute` resolves by its last segment, and the
         // `.fsi` declaration is not a competing Function node.
         assert_eq!(callers(&store, "compute"), vec!["run".to_string()]);
+    }
+}
+
+/// Issue #143: static MSBuild reading through the real ingest path.
+#[cfg(test)]
+mod msbuild_ingest_tests {
+    use super::index_directory;
+    use crate::graph::GraphStore;
+    use std::fs;
+
+    fn names(store: &GraphStore, a: &str, edge: &str, b: &str, ret_a: bool) -> Vec<String> {
+        let mut v: Vec<String> = store
+            .match_pattern(a, edge, b, None, ret_a, 100)
+            .unwrap()
+            .into_iter()
+            .map(|n| n.name)
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn mixed_csharp_fsharp_projects_get_declared_reference_edges() {
+        let _guard = crate::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev = std::env::var_os("NEXUS_CONFIG_DIR");
+        let base =
+            std::env::temp_dir().join(format!("nexus_msbuild_ingest_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let dir = base.join("repo");
+        fs::create_dir_all(base.join("config")).unwrap();
+        std::env::set_var("NEXUS_CONFIG_DIR", base.join("config"));
+        for (rel, body) in [
+            (
+                "src/App/App.csproj",
+                r#"<Project><ItemGroup>
+  <ProjectReference Include="..\Lib\Lib.fsproj" />
+  <ProjectReference Update="..\Util\Util.csproj" />
+  <ProjectReference Include="..\Gone\Gone.csproj" />
+  <PackageReference Include="Serilog" Version="3.1.1" />
+</ItemGroup>
+<ItemGroup Condition="'$(Configuration)'=='Debug'">
+  <ProjectReference Include="..\Util\Util.csproj" />
+</ItemGroup></Project>"#,
+            ),
+            (
+                "src/Lib/Lib.fsproj",
+                "<Project><ItemGroup><Compile Include=\"Calc.fs\" /></ItemGroup></Project>",
+            ),
+            ("src/Lib/Calc.fs", "module Calc\nlet add a b = a + b\n"),
+            ("src/Util/Util.csproj", "<Project><ItemGroup>"),
+        ] {
+            let p = dir.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, body).unwrap();
+        }
+        let store = GraphStore::open(&base.join("graph.db")).unwrap();
+        let stats = index_directory(&dir, &store).unwrap();
+        match prev {
+            Some(v) => std::env::set_var("NEXUS_CONFIG_DIR", v),
+            None => std::env::remove_var("NEXUS_CONFIG_DIR"),
+        }
+
+        assert_eq!(stats.files_by_language.get("msbuild"), Some(&3));
+        assert_eq!(stats.files_by_language.get("fsharp"), Some(&1));
+        assert_eq!(
+            names(&store, "Project", "REFERENCES_PROJECT", "Project", false),
+            vec!["Lib".to_string()]
+        );
+        assert_eq!(
+            names(
+                &store,
+                "Project",
+                "REFERENCES_PROJECT_CONDITIONAL",
+                "Project",
+                false
+            ),
+            vec!["Util".to_string()]
+        );
+        assert_eq!(
+            names(&store, "Project", "REFERENCES_PACKAGE", "Package", false),
+            vec!["Serilog".to_string()]
+        );
+
+        let refs = store.msbuild_refs(Some("src/App/App.csproj")).unwrap();
+        let summary: Vec<(String, String)> = refs
+            .iter()
+            .map(|r| (r.operation.clone(), r.resolution.clone()))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("include".to_string(), "resolved".to_string()),
+                ("update".to_string(), "not_a_dependency".to_string()),
+                ("include".to_string(), "missing_or_unindexed".to_string()),
+                ("include".to_string(), "package".to_string()),
+                ("include".to_string(), "resolved".to_string()),
+            ]
+        );
+        assert_eq!(refs[3].version.as_deref(), Some("3.1.1"));
+        assert_eq!(
+            refs[4].condition.as_deref(),
+            Some("'$(Configuration)'=='Debug'")
+        );
+
+        let diags: Vec<(String, String)> = store
+            .coverage("diagnostic")
+            .unwrap()
+            .into_iter()
+            .map(|d| (d.0, d.2))
+            .collect();
+        assert!(diags.contains(&(
+            "msbuild_malformed_xml".to_string(),
+            "src/Util/Util.csproj".to_string()
+        )));
+        assert!(diags.contains(&(
+            "msbuild_reference_missing_or_unindexed".to_string(),
+            "src/App/App.csproj:4".to_string()
+        )));
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -29,6 +29,12 @@ pub struct Config {
     /// are applied by the ordinary ingest path before any file is read.
     #[serde(default)]
     pub vault_index: VaultIndexConfig,
+    /// Static MSBuild project-file reading (issue #143): `.csproj`/`.fsproj`/
+    /// `.vbproj`/`.props`/`.targets` contribute Project/Package nodes and
+    /// declared-reference edges. On by default; never evaluates, restores or
+    /// runs anything, and stores no property values or file content.
+    #[serde(default)]
+    pub msbuild_index: MsbuildIndexConfig,
     /// Human-registered external knowledge sources (e.g. an Obsidian vault).
     /// Registration is deliberately a CLI/control-plane act, never an MCP
     /// write path - agents can discover sources via `list_sources`, not
@@ -225,6 +231,22 @@ impl Default for ConfigIndexConfig {
 pub struct VaultIndexConfig {
     #[serde(default)]
     pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MsbuildIndexConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for MsbuildIndexConfig {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
 }
 
 impl Config {

@@ -112,8 +112,32 @@ pub(crate) fn coverage_for_store(store: &GraphStore) -> Result<serde_json::Value
         .map(|(code, _, path)| json!({ "code": code, "file": path }))
         .collect();
 
+    // Issue #143: declared MSBuild items by (item_type, operation,
+    // resolution), plus capped examples of anything that did not resolve.
+    let refs = store.msbuild_refs(None)?;
+    let mut msbuild_counts: std::collections::BTreeMap<String, usize> = Default::default();
+    for r in &refs {
+        *msbuild_counts
+            .entry(format!("{}/{}/{}", r.item_type, r.operation, r.resolution))
+            .or_default() += 1;
+    }
+    let unresolved: Vec<_> = refs
+        .iter()
+        .filter(|r| !matches!(r.resolution.as_str(), "resolved" | "package" | "not_a_dependency"))
+        .take(COVERAGE_ROW_CAP)
+        .map(|r| json!({ "project": r.project, "line": r.line, "target": r.target, "resolution": r.resolution }))
+        .collect();
+    let conditional = refs.iter().filter(|r| r.condition.is_some()).count();
+
     Ok(json!({
         "languages": languages,
+        "msbuild": {
+            "declared_items": refs.len(),
+            "by_type_operation_resolution": msbuild_counts,
+            "conditional_items": conditional,
+            "unresolved_examples": unresolved,
+            "note": "Statically read, never evaluated: Update/Remove are not dependencies, Condition text is unevaluated (conditional edges use *_CONDITIONAL kinds), and $(...)/globs are not expanded.",
+        },
         "skipped_extensions": skipped,
         "skipped_extensions_omitted": skipped_omitted,
         "diagnostics": diagnostics,

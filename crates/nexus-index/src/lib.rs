@@ -1,3 +1,4 @@
+pub mod canvas;
 pub mod cypher;
 pub mod docs;
 pub mod enrich;
@@ -5,6 +6,7 @@ pub mod graph;
 pub mod ingest;
 pub mod language;
 pub mod lsp;
+pub mod msbuild;
 pub mod obsidian;
 pub mod project;
 pub mod queries;
