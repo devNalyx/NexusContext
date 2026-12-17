@@ -582,7 +582,9 @@ mod tests {
             .match_pattern(a, edge, b, None, ret_a, 100)
             .unwrap()
             .into_iter()
-            .map(|n| n.name)
+            // File nodes keep the platform separator (`Projects\\Api.md` on
+            // Windows); compare separator-neutral paths.
+            .map(|n| n.name.replace('\\', "/"))
             .collect();
         v.sort();
         v
