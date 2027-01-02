@@ -115,7 +115,12 @@ control API's `status.get` (`crates/nexusd/src/control.rs`) reports:
   exists purely to stop that in-flight pass from wastefully finishing a
   rebuild that's already known to be stale, not to prevent any data loss.
   A nonzero count means that's actually happening on a project whose edit
-  bursts outlast a single reindex pass.
+  bursts outlast a single reindex pass. Since issue #156, only real content
+  changes can bump `REINDEX_GENERATION` (read-only IN_OPEN events cannot), a
+  superseded pass leaves its root pending without being counted as a success
+  or failure, and the next pass is guaranteed to complete even under
+  continuous edits; per-project `auto_reindex_superseded_count` /
+  `last_auto_reindex_superseded_unix` in `stats.get` expose the count.
 
 ## What's opt-in (off unless you turn it on)
 

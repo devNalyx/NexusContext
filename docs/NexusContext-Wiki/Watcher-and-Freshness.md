@@ -88,6 +88,42 @@ uses), compared against the signature from the last real reindex. A
 wake-up with an unchanged signature is now a genuine no-op: no unwatch, no
 reindex, no re-watch dance at all.
 
+## Superseded passes and busy-repository starvation (issue #156)
+
+A subsequent live incident on an actively edited ~9,000-node repository
+showed a different failure mode: most auto-reindex passes rolled back as
+`superseded`, `last_indexed_unix` stayed days old, and
+`auto_reindex_fail_count` stayed zero because the watcher treated
+`Ok(stats)` with `stats.superseded == true` as a success. The event that
+superseded the pass then landed inside `MIN_REINDEX_GAP` and was *dropped*
+rather than postponed, and the pre-pass `content_signatures` entry was
+recorded anyway — so no follow-up pass ran.
+
+Four changes in `crates/nexusd/src/watcher.rs` and
+`crates/nexus-index/src/project.rs` close it:
+
+- **Superseded is neither success nor failure.** `stats.superseded`
+  is recorded via `record_auto_reindex_superseded` and surfaced as
+  `auto_reindex_superseded_count` / `last_auto_reindex_superseded_unix`
+  on each project's registry entry and in `stats.get`'s `reindex` block.
+  A stale-pending warning is logged if a project has changes but no
+  completed index for over 10 minutes.
+- **Dirty roots are never dropped by `MIN_REINDEX_GAP`.** A
+  pure `ReindexScheduler` tracks `pending` roots; gap postponements are
+  retried automatically when the gap expires (`recv_timeout` wakes on the
+  earliest pending root), and `content_signatures` is only advanced on a
+  completed pass.
+- **Read-only events no longer cancel a pass.** `note_possible_supersession`
+  compares the root's `content_signature_with_config` against the value
+  sampled when the in-flight pass started, so IN_OPEN events from builds,
+  `git status`, or the indexer's own reads cannot bump
+  `REINDEX_GENERATION`.
+- **Never starve.** After one superseded pass, the next attempt calls
+  `index_project_without_supersession`, which is immune to supersession
+  while it runs; a complete index seconds old beats an unbounded chain of
+  rolled-back passes. Subsequent passes resume normal cooperative
+  supersession once a pass completes.
+
 ## The `root_path: "."` incident and the inotify watch budget
 
 A real incident on the dogfooding box: `nexus reindex .` stored

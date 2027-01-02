@@ -28,8 +28,9 @@ pub use language::Language;
 pub use obsidian::export_obsidian;
 pub use project::{
     artifact_path, delete_project, export_project, graph_db_path, import_project, index_project,
-    index_project_deep, indexing_status, note_possible_supersession, project_disk_usage,
-    record_auto_reindex, touch_and_catchup, touch_queried, IndexingStatus,
+    index_project_deep, index_project_without_supersession, indexing_status,
+    note_possible_supersession, project_disk_usage, record_auto_reindex,
+    record_auto_reindex_superseded, touch_and_catchup, touch_queried, IndexingStatus,
 };
 pub use queries::{
     call_graph_dot, coverage_report, detect_changes, detect_changes_blast_radius, detect_dead_code,
