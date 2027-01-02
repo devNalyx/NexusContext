@@ -224,38 +224,33 @@ fn run() -> anyhow::Result<()> {
     let mut evicted_at: HashMap<PathBuf, Instant> = HashMap::new();
     sync_watches(&mut debouncer, &mut watched, &mut evicted_at);
     let mut last_sync = Instant::now();
-    let mut last_attempt: HashMap<PathBuf, Instant> = HashMap::new();
-    let mut content_signatures: HashMap<PathBuf, u64> = HashMap::new();
+    let mut scheduler = ReindexScheduler::default();
 
     loop {
-        match rx.recv_timeout(REGISTRY_RESYNC_INTERVAL) {
+        // Wake when either the registry resync is due or the earliest gap
+        // postponement expires, so a postponed dirty root is retried without
+        // waiting for another filesystem event.
+        let wait = scheduler.next_wait(Instant::now(), REGISTRY_RESYNC_INTERVAL);
+        let mut event_roots: HashSet<PathBuf> = HashSet::new();
+        match rx.recv_timeout(wait) {
             Ok(message) => {
                 WATCHER_QUEUE_DEPTH.fetch_sub(1, Ordering::Relaxed);
-                let mut to_reindex: HashSet<PathBuf> = HashSet::new();
                 // Fact invalidation needs the changed *files*, not just the
                 // dirty root: an anchor on src/a.rs must go stale when that
                 // file changes, without disturbing facts anchored elsewhere.
                 let mut changed_paths: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
                 let mut hit_watch_limit =
-                    collect_dirty_roots(message, &watched, &mut to_reindex, &mut changed_paths);
+                    collect_dirty_roots(message, &watched, &mut event_roots, &mut changed_paths);
 
-                // A reindex can take far longer than events arrive on a large
-                // project, so while one is running, every separate debounced burst that
-                // lands for the same project (or another) queues up in this
-                // channel independently, since it's unbounded and nothing else
-                // is draining it. Left alone, N queued bursts for one project
-                // become N full serial reindexes played back one after
-                // another long after the real edits happened, each ~11
-                // minutes apart on this project's numbers, with the "file
-                // change" in the log being nothing more than the previous
-                // reindex finally finishing. Draining everything already
-                // queued and collapsing it into one pass fixes that: a full
-                // reindex started after the last of them already captures
-                // every change that arrived before it, so only one is needed.
+                // Drain everything already queued so N bursts become one pass.
                 while let Ok(message) = rx.try_recv() {
                     WATCHER_QUEUE_DEPTH.fetch_sub(1, Ordering::Relaxed);
-                    hit_watch_limit |=
-                        collect_dirty_roots(message, &watched, &mut to_reindex, &mut changed_paths);
+                    hit_watch_limit |= collect_dirty_roots(
+                        message,
+                        &watched,
+                        &mut event_roots,
+                        &mut changed_paths,
+                    );
                 }
 
                 // Independent of the reindex decision: even a no-op rewrite
@@ -264,128 +259,144 @@ fn run() -> anyhow::Result<()> {
                 invalidate_anchored_facts(&watched, &changed_paths);
 
                 if hit_watch_limit {
-                    // The proactive budget in sync_watches already tries to
-                    // avoid this - a live ENOSPC despite that means the
-                    // per-project estimate undercounted (a directory grew
-                    // after being estimated, symlinks, a race) or something
-                    // else on the system is also consuming watches. Relieve
-                    // pressure immediately rather than waiting up to
-                    // REGISTRY_RESYNC_INTERVAL and leaving every other app
-                    // on the machine still starved in the meantime.
                     evict_least_recently_used(&mut debouncer, &mut watched, &mut evicted_at);
-                }
-
-                for root in to_reindex {
-                    if let Some(attempted_at) = last_attempt.get(&root) {
-                        if attempted_at.elapsed() < MIN_REINDEX_GAP {
-                            tracing::debug!(
-                                project = %root.display(),
-                                "file change detected, skipping - too soon after the last auto-reindex attempt"
-                            );
-                            continue;
-                        }
-                    }
-                    // Cheap check before paying for an expensive reindex:
-                    // notify firing on opens (not just writes, see
-                    // MIN_REINDEX_GAP's doc comment) means any read-only
-                    // tool poking around the tree - git status, cargo
-                    // build, an editor, another diagnostic command - can
-                    // wake this loop up with nothing having actually
-                    // changed. Comparing a path+size+mtime signature over
-                    // exactly the files indexing would touch catches that
-                    // before it costs a real reindex; only a genuine
-                    // difference proceeds past this point.
-                    // Config-aware so enabling/excluding YAML/JSON is visible
-                    // to this cheap pre-reindex check (issue #112).
-                    let paths = nexus_core::Paths::resolve();
-                    let config = nexus_core::Config::load(&paths.config_file()).unwrap_or_default();
-                    let signature =
-                        nexus_index::content_signature_with_config(&root, &config.config_index);
-                    if content_signatures.get(&root) == Some(&signature) {
-                        tracing::debug!(
-                            project = %root.display(),
-                            "file change detected, but indexed content is unchanged - skipping"
-                        );
-                        continue;
-                    }
-
-                    tracing::info!(project = %root.display(), "file change detected, reindexing");
-
-                    // Indexing itself opens and reads every file in the tree
-                    // to parse it - and notify's Linux backend subscribes to
-                    // IN_OPEN, not just writes (see inotify.rs's watchmask),
-                    // so those reads are otherwise indistinguishable from a
-                    // real edit once debounced. Unwatching for the duration
-                    // avoids that, but re-watching afterward isn't free
-                    // either: notify's recursive watch setup walks the whole
-                    // tree opening every subdirectory to register a watch on
-                    // it, and since the root's own watch is registered first
-                    // (before the walk reaches its children), those
-                    // subdirectory opens land right back on the watch we
-                    // just re-created - a burst of self-generated "changed"
-                    // events at the exact moment we resume watching.
-                    let _ = debouncer.watcher().unwatch(&root);
-                    let reindex_start = Instant::now();
-                    let success = match nexus_index::index_project(&root) {
-                        Ok(_) => true,
-                        Err(err) => {
-                            tracing::warn!(project = %root.display(), error = %err, "auto-reindex failed");
-                            false
-                        }
-                    };
-                    let estimate = watched.get(&root).copied().unwrap_or_else(|| {
-                        nexus_index::estimate_watch_count(&root, watch_budget())
-                    });
-                    // Deliberately doesn't check EVICTION_COOLDOWN/
-                    // is_admission_candidate here, unlike sync_watches -
-                    // cooldown governs re-*admission* of a project nothing
-                    // has actually touched since it was evicted; a project
-                    // that just got reindexed because its files genuinely
-                    // changed has earned a fresh watch regardless of
-                    // whether it happened to be evicted moments earlier in
-                    // the same batch. Self-limiting either way: under
-                    // persistent real pressure the watch() call below
-                    // fails (not recorded in `watched`), and the cooldown
-                    // still holds for sync_watches' own admission path
-                    // afterward.
-                    if debouncer
-                        .watcher()
-                        .watch(&root, RecursiveMode::Recursive)
-                        .is_ok()
-                    {
-                        watched.insert(root.clone(), estimate);
-                    } else {
-                        // Let the next periodic sync_watches retry rather than
-                        // silently giving up on this project forever - it
-                        // only recognizes a project as needing a (re)watch
-                        // when it's missing from `watched`.
-                        watched.remove(&root);
-                    }
-                    WATCHED_COUNT.store(watched.len(), Ordering::Relaxed);
-                    WATCH_ESTIMATE_USED.store(watched.values().sum(), Ordering::Relaxed);
-                    // Recorded now, after re-watching, rather than before
-                    // indexing started - so MIN_REINDEX_GAP is measured from
-                    // "we just finished handling this project" rather than
-                    // "we started 11 minutes ago". That's what actually
-                    // absorbs the re-watch's own self-generated burst above:
-                    // it lands within the gap of *this* attempt and gets
-                    // skipped by the check at the top of this loop, instead
-                    // of always passing because 11 minutes had already
-                    // elapsed since a start-of-attempt timestamp.
-                    last_attempt.insert(root.clone(), Instant::now());
-                    // The pre-reindex signature, not a freshly-recomputed
-                    // one - this is "what we just handled", so the next
-                    // wake-up only proceeds if something differs from it.
-                    content_signatures.insert(root.clone(), signature);
-                    nexus_index::record_auto_reindex(
-                        &root,
-                        reindex_start.elapsed().as_millis() as u64,
-                        success,
-                    );
                 }
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
+        }
+
+        // Every event-derived root is pending until a completed reindex (or a
+        // proven no-content-change) handles it - never dropped by the gap
+        // check (issue #156).
+        for root in &event_roots {
+            scheduler.mark_dirty(root.clone(), Instant::now());
+        }
+        scheduler.retain_watched(&watched);
+
+        for root in scheduler.due_roots(Instant::now()) {
+            // Cheap check before paying for an expensive reindex:
+            // notify firing on opens (not just writes, see
+            // MIN_REINDEX_GAP's doc comment) means any read-only
+            // tool poking around the tree - git status, cargo
+            // build, an editor, another diagnostic command - can
+            // wake this loop up with nothing having actually
+            // changed. Comparing a path+size+mtime signature over
+            // exactly the files indexing would touch catches that
+            // before it costs a real reindex; only a genuine
+            // difference proceeds past this point.
+            // Config-aware so enabling/excluding YAML/JSON is visible
+            // to this cheap pre-reindex check (issue #112).
+            let paths = nexus_core::Paths::resolve();
+            let config = nexus_core::Config::load(&paths.config_file()).unwrap_or_default();
+            let signature = nexus_index::content_signature_with_config(&root, &config.config_index);
+            if !scheduler.should_attempt(&root, signature) {
+                tracing::debug!(
+                    project = %root.display(),
+                    "file change detected, but indexed content is unchanged - skipping"
+                );
+                continue;
+            }
+
+            tracing::info!(project = %root.display(), "file change detected, reindexing");
+
+            // Indexing itself opens and reads every file in the tree
+            // to parse it - and notify's Linux backend subscribes to
+            // IN_OPEN, not just writes (see inotify.rs's watchmask),
+            // so those reads are otherwise indistinguishable from a
+            // real edit once debounced. Unwatching for the duration
+            // avoids that, but re-watching afterward isn't free
+            // either: notify's recursive watch setup walks the whole
+            // tree opening every subdirectory to register a watch on
+            // it, and since the root's own watch is registered first
+            // (before the walk reaches its children), those
+            // subdirectory opens land right back on the watch we
+            // just re-created - a burst of self-generated "changed"
+            // events at the exact moment we resume watching.
+            let _ = debouncer.watcher().unwatch(&root);
+            let reindex_start = Instant::now();
+            let outcome = if scheduler.allow_supersession(&root) {
+                match nexus_index::index_project(&root) {
+                    Ok(stats) if stats.superseded => AttemptOutcome::Superseded,
+                    Ok(_) => AttemptOutcome::Success,
+                    Err(err) => {
+                        tracing::warn!(
+                            project = %root.display(),
+                            error = %err,
+                            "auto-reindex failed"
+                        );
+                        AttemptOutcome::Failed
+                    }
+                }
+            } else {
+                // The guaranteed-to-finish follow-up pass after a superseded
+                // one (issue #156): ignore any newer events while it runs so a
+                // continuously edited repository still gets a complete index.
+                match nexus_index::index_project_without_supersession(&root) {
+                    Ok(_) => AttemptOutcome::Success,
+                    Err(err) => {
+                        tracing::warn!(
+                            project = %root.display(),
+                            error = %err,
+                            "auto-reindex follow-up failed"
+                        );
+                        AttemptOutcome::Failed
+                    }
+                }
+            };
+            let estimate = watched
+                .get(&root)
+                .copied()
+                .unwrap_or_else(|| nexus_index::estimate_watch_count(&root, watch_budget()));
+            // Deliberately doesn't check EVICTION_COOLDOWN/
+            // is_admission_candidate here, unlike sync_watches -
+            // cooldown governs re-*admission* of a project nothing
+            // has actually touched since it was evicted; a project
+            // that just got reindexed because its files genuinely
+            // changed has earned a fresh watch regardless of
+            // whether it happened to be evicted moments earlier in
+            // the same batch. Self-limiting either way: under
+            // persistent real pressure the watch() call below
+            // fails (not recorded in `watched`), and the cooldown
+            // still holds for sync_watches' own admission path
+            // afterward.
+            if debouncer
+                .watcher()
+                .watch(&root, RecursiveMode::Recursive)
+                .is_ok()
+            {
+                watched.insert(root.clone(), estimate);
+            } else {
+                watched.remove(&root);
+            }
+            WATCHED_COUNT.store(watched.len(), Ordering::Relaxed);
+            WATCH_ESTIMATE_USED.store(watched.values().sum(), Ordering::Relaxed);
+            // Recorded now, after re-watching, rather than before
+            // indexing started - so MIN_REINDEX_GAP is measured from
+            // "we just finished handling this project" rather than
+            // "we started 11 minutes ago". That's what actually
+            // absorbs the re-watch's own self-generated burst above.
+            let finished_at = Instant::now();
+            let elapsed_ms = reindex_start.elapsed().as_millis() as u64;
+            match outcome {
+                AttemptOutcome::Success => {
+                    // The pre-reindex signature, not a freshly-recomputed one -
+                    // this is "what we just handled", so the next wake-up only
+                    // proceeds if something differs from it.
+                    nexus_index::record_auto_reindex(&root, elapsed_ms, true);
+                }
+                AttemptOutcome::Superseded => {
+                    nexus_index::record_auto_reindex_superseded(&root, elapsed_ms);
+                    tracing::warn!(
+                        project = %root.display(),
+                        "auto-reindex was superseded; leaving root pending for a follow-up pass"
+                    );
+                }
+                AttemptOutcome::Failed => {
+                    nexus_index::record_auto_reindex(&root, elapsed_ms, false);
+                }
+            }
+            scheduler.finish(&root, signature, outcome, finished_at);
         }
 
         if last_sync.elapsed() > REGISTRY_RESYNC_INTERVAL {
@@ -394,6 +405,150 @@ fn run() -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Result of one watcher-triggered reindex attempt. `Superseded` is distinct
+/// from both `Success` and `Failed`: the pass rolled back and did **not**
+/// update `last_indexed_unix`, so it must never be counted as a success
+/// (issue #156).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AttemptOutcome {
+    Success,
+    Superseded,
+    Failed,
+}
+
+/// Pure state machine for the watcher's dirty-root/gap accounting, factored
+/// out of `run` so the starvation fixes from issue #156 are unit-testable
+/// without a live inotify watcher or real wall-clock delays.
+#[derive(Default)]
+struct ReindexScheduler {
+    /// When the last attempt for a root finished (set *after* re-watching).
+    last_attempt: HashMap<PathBuf, Instant>,
+    /// Signature of the content the last successful pass handled.
+    content_signatures: HashMap<PathBuf, u64>,
+    /// Roots with a change that still needs a completed reindex. A root is
+    /// added when a non-noise event arrives and removed only after a
+    /// successful (or non-superseded) pass, or when its signature proves the
+    /// indexed content is unchanged. Postponed roots stay here so the gap
+    /// check never drops them.
+    pending: HashSet<PathBuf>,
+    /// Consecutive superseded passes for a root; one supersession arms the
+    /// next attempt with supersession disabled so it is guaranteed to finish.
+    superseded_streak: HashMap<PathBuf, u32>,
+    /// When a root first became pending, for the "changes but no complete
+    /// index for some time" warning.
+    pending_since: HashMap<PathBuf, Instant>,
+    /// Roots already warned about; cleared once a pass completes.
+    warned_stale: HashSet<PathBuf>,
+}
+
+/// Warn after this long with a dirty root that has no complete index.
+const STALE_PENDING_WARN_AFTER: Duration = Duration::from_secs(10 * 60);
+
+impl ReindexScheduler {
+    fn mark_dirty(&mut self, root: PathBuf, now: Instant) {
+        self.pending.insert(root.clone());
+        self.pending_since.entry(root).or_insert(now);
+    }
+
+    fn retain_watched(&mut self, watched: &HashMap<PathBuf, usize>) {
+        self.pending.retain(|root| watched.contains_key(root));
+        self.pending_since
+            .retain(|root, _| watched.contains_key(root));
+    }
+
+    /// Shortest wait until a pending root is due for retry, capped at `max_wait`
+    /// (the registry resync interval in production).
+    fn next_wait(&self, now: Instant, max_wait: Duration) -> Duration {
+        let mut wait = max_wait;
+        for root in &self.pending {
+            let remaining = match self.last_attempt.get(root) {
+                Some(attempted_at) => {
+                    MIN_REINDEX_GAP.saturating_sub(now.duration_since(*attempted_at))
+                }
+                None => Duration::from_millis(0),
+            };
+            if remaining.is_zero() {
+                return Duration::from_millis(0);
+            }
+            if remaining < wait {
+                wait = remaining;
+            }
+        }
+        wait
+    }
+
+    fn due_roots(&self, now: Instant) -> Vec<PathBuf> {
+        let mut due: Vec<PathBuf> = self
+            .pending
+            .iter()
+            .filter(|root| {
+                self.last_attempt
+                    .get(*root)
+                    .is_none_or(|attempted| now.duration_since(*attempted) >= MIN_REINDEX_GAP)
+            })
+            .cloned()
+            .collect();
+        due.sort();
+        due
+    }
+
+    /// Whether a due root's signature differs from what was last indexed.
+    /// Clears `pending` (and its staleness timer) for an unchanged no-op.
+    fn should_attempt(&mut self, root: &Path, signature: u64) -> bool {
+        if self.content_signatures.get(root) == Some(&signature) {
+            self.pending.remove(root);
+            self.pending_since.remove(root);
+            self.warned_stale.remove(root);
+            false
+        } else {
+            true
+        }
+    }
+
+    /// Whether this attempt may be cooperatively cancelled by a newer event.
+    /// False for the guaranteed-to-finish follow-up after a superseded pass.
+    fn allow_supersession(&self, root: &Path) -> bool {
+        self.superseded_streak.get(root).copied().unwrap_or(0) == 0
+    }
+
+    fn finish(&mut self, root: &Path, signature: u64, outcome: AttemptOutcome, now: Instant) {
+        self.last_attempt.insert(root.to_path_buf(), now);
+        match outcome {
+            AttemptOutcome::Success => {
+                self.content_signatures
+                    .insert(root.to_path_buf(), signature);
+                self.pending.remove(root);
+                self.pending_since.remove(root);
+                self.warned_stale.remove(root);
+                self.superseded_streak.remove(root);
+            }
+            AttemptOutcome::Superseded | AttemptOutcome::Failed => {
+                // Do NOT advance `content_signatures` to the pre-pass
+                // snapshot: nothing was indexed, so a no-further-edit
+                // follow-up must still run (#156).
+                self.pending.insert(root.to_path_buf());
+                if outcome == AttemptOutcome::Superseded {
+                    *self
+                        .superseded_streak
+                        .entry(root.to_path_buf())
+                        .or_insert(0) += 1;
+                }
+                if self
+                    .pending_since
+                    .get(root)
+                    .is_some_and(|since| now.duration_since(*since) >= STALE_PENDING_WARN_AFTER)
+                    && self.warned_stale.insert(root.to_path_buf())
+                {
+                    tracing::warn!(
+                        project = %root.display(),
+                        "project has had changes but no completed auto-reindex for over 10 minutes"
+                    );
+                }
+            }
+        }
+    }
 }
 
 /// Turns one channel message (a debounced batch of events, or a watcher
@@ -1160,9 +1315,7 @@ mod heal_noncanonical_root_paths_tests {
             auto_reindex_total_ms: 0,
             last_auto_reindex_ms: 0,
             last_auto_reindex_unix: 0,
-            source_id: None,
-            source_kind: None,
-            source_resource: None,
+            ..Default::default()
         }
     }
 
@@ -1228,5 +1381,155 @@ mod heal_noncanonical_root_paths_tests {
         let mut projects = vec![entry("/nonexistent/nexus-watcher-heal-test-path", now)];
         let changed = heal_noncanonical_root_paths(&mut projects, now, 6 * 3600);
         assert!(!changed);
+    }
+}
+
+/// Regression tests for issue #156's watcher starvation: superseded passes
+/// must leave their root pending, gap postponements must never drop a dirty
+/// root, and one follow-up pass must be guaranteed to finish so a busy repo
+/// always converges to a complete index. Uses virtual `Instant`s (no sleeps,
+/// no live inotify) so the timing behavior is tested deterministically.
+#[cfg(test)]
+mod reindex_scheduler_tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn root(name: &str) -> PathBuf {
+        PathBuf::from(format!("/tmp/nexus-156-{name}"))
+    }
+
+    #[test]
+    fn an_event_during_a_pass_leads_to_a_completed_follow_up_without_another_edit() {
+        let mut scheduler = ReindexScheduler::default();
+        let project = root("single_supersession");
+        let t0 = Instant::now();
+        let signature = 111;
+
+        scheduler.mark_dirty(project.clone(), t0);
+        assert_eq!(scheduler.due_roots(t0), vec![project.clone()]);
+        assert!(scheduler.should_attempt(&project, signature));
+        assert!(scheduler.allow_supersession(&project));
+
+        // The pass bails out as superseded after a change landed mid-run.
+        let t1 = t0 + Duration::from_secs(2);
+        scheduler.finish(&project, signature, AttemptOutcome::Superseded, t1);
+
+        // It must NOT have recorded the signature or cleared `pending`, and
+        // the postponed retry must wake as soon as the gap expires - no
+        // further filesystem event required.
+        assert!(!scheduler.pending.is_empty());
+        let wait = scheduler.next_wait(t1, Duration::from_secs(600));
+        assert_eq!(wait, MIN_REINDEX_GAP);
+        assert_eq!(
+            scheduler.next_wait(t1, REGISTRY_RESYNC_INTERVAL),
+            REGISTRY_RESYNC_INTERVAL
+        );
+        assert!(scheduler.due_roots(t1).is_empty());
+
+        let t2 = t1 + MIN_REINDEX_GAP;
+        assert_eq!(scheduler.due_roots(t2), vec![project.clone()]);
+        assert!(
+            scheduler.should_attempt(&project, signature),
+            "a superseded pass recorded no signature; its follow-up must still run"
+        );
+        assert!(
+            !scheduler.allow_supersession(&project),
+            "the follow-up after a superseded pass must be guaranteed to finish"
+        );
+
+        let t3 = t2 + Duration::from_secs(30);
+        scheduler.finish(&project, signature, AttemptOutcome::Success, t3);
+        assert!(
+            scheduler.pending.is_empty(),
+            "the follow-up completes the pass"
+        );
+        assert!(scheduler.due_roots(t3 + MIN_REINDEX_GAP).is_empty());
+    }
+
+    /// "A change every few seconds for several minutes still gives a
+    /// completed index within a set limit" (issue #156's Done criteria),
+    /// simulated with virtual time so the entire multi-minute scenario runs
+    /// in milliseconds.
+    #[test]
+    fn continuous_edits_do_not_starve_a_completed_index() {
+        let mut scheduler = ReindexScheduler::default();
+        let project = root("continuous_edits");
+        let mut now = Instant::now();
+        let mut signature = 1000_u64;
+        let mut completed_at: Option<Instant> = None;
+        let mut last_edit_at = now;
+
+        // 10 minutes of edits every 3 seconds, with 2-second passes. The
+        // gap is 180s, so at most ~3 attempts can happen in that window;
+        // after the first supersession, the next attempt cannot be cancelled
+        // and therefore must complete.
+        for _ in 0..200 {
+            signature += 1;
+            now += Duration::from_secs(3);
+            last_edit_at = now;
+            scheduler.mark_dirty(project.clone(), now);
+            for due in scheduler.due_roots(now) {
+                assert_eq!(due, project);
+                let outcome = if scheduler.allow_supersession(&project) {
+                    AttemptOutcome::Superseded
+                } else {
+                    AttemptOutcome::Success
+                };
+                scheduler.finish(&project, signature, outcome, now + Duration::from_secs(2));
+                if outcome == AttemptOutcome::Success {
+                    completed_at = Some(now + Duration::from_secs(2));
+                    break;
+                }
+            }
+            if completed_at.is_some() {
+                break;
+            }
+        }
+
+        let completed_at = completed_at.expect("continuous edits must not starve a full pass");
+        assert!(
+            completed_at - last_edit_at <= Duration::from_secs(180),
+            "a complete index must land promptly after the last edit, not drift forever"
+        );
+        assert!(scheduler.pending.is_empty());
+    }
+
+    #[test]
+    fn read_only_events_after_a_successful_pass_do_not_trigger_a_reindex() {
+        let mut scheduler = ReindexScheduler::default();
+        let project = root("read_only");
+        let t0 = Instant::now();
+
+        scheduler.mark_dirty(project.clone(), t0);
+        scheduler.finish(
+            &project,
+            42,
+            AttemptOutcome::Success,
+            t0 + Duration::from_secs(5),
+        );
+        // A read-only open event with the same content signature.
+        scheduler.mark_dirty(project.clone(), t0 + Duration::from_secs(10));
+        assert!(!scheduler.should_attempt(&project, 42));
+        assert!(scheduler.pending.is_empty());
+    }
+
+    #[test]
+    fn a_failed_attempt_is_not_counted_as_a_completed_index() {
+        let mut scheduler = ReindexScheduler::default();
+        let project = root("failed_attempt");
+        let t0 = Instant::now();
+
+        scheduler.mark_dirty(project.clone(), t0);
+        scheduler.finish(
+            &project,
+            7,
+            AttemptOutcome::Failed,
+            t0 + Duration::from_secs(1),
+        );
+        assert!(!scheduler.pending.is_empty());
+        assert!(scheduler
+            .due_roots(t0 + Duration::from_secs(1) + MIN_REINDEX_GAP)
+            .contains(&project));
+        assert!(scheduler.should_attempt(&project, 7));
     }
 }

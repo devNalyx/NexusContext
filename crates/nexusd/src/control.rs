@@ -454,6 +454,11 @@ fn stats_get() -> Result<Value> {
         .iter()
         .map(|p| p.auto_reindex_total_ms)
         .sum();
+    let total_auto_reindex_superseded_count: u64 = registry
+        .projects
+        .iter()
+        .map(|p| p.auto_reindex_superseded_count)
+        .sum();
 
     Ok(json!({
         "mcp_tools": tool_stats_json(&usage.mcp_tools),
@@ -461,16 +466,19 @@ fn stats_get() -> Result<Value> {
         "reindex": {
             "total_auto_reindex_count": total_auto_reindex_count,
             "total_auto_reindex_fail_count": total_auto_reindex_fail_count,
+            "total_auto_reindex_superseded_count": total_auto_reindex_superseded_count,
             "avg_auto_reindex_ms": avg(total_auto_reindex_ms, total_auto_reindex_count),
             "projects": registry.projects.iter()
-                .filter(|p| p.auto_reindex_count + p.auto_reindex_fail_count > 0)
+                .filter(|p| p.auto_reindex_count + p.auto_reindex_fail_count + p.auto_reindex_superseded_count > 0)
                 .map(|p| json!({
                     "root_path": p.root_path,
                     "auto_reindex_count": p.auto_reindex_count,
                     "auto_reindex_fail_count": p.auto_reindex_fail_count,
+                    "auto_reindex_superseded_count": p.auto_reindex_superseded_count,
                     "avg_auto_reindex_ms": avg(p.auto_reindex_total_ms, p.auto_reindex_count),
                     "last_auto_reindex_ms": p.last_auto_reindex_ms,
                     "last_auto_reindex_unix": p.last_auto_reindex_unix,
+                    "last_auto_reindex_superseded_unix": p.last_auto_reindex_superseded_unix,
                 }))
                 .collect::<Vec<_>>()
         },

@@ -1713,9 +1713,7 @@ mod tests {
             auto_reindex_total_ms: 0,
             last_auto_reindex_ms: 0,
             last_auto_reindex_unix: 0,
-            source_id: None,
-            source_kind: None,
-            source_resource: None,
+            ..Default::default()
         };
 
         let warm = index_freshness_json_from(Some(&entry), 1000 + 3600, 3600);
@@ -1740,9 +1738,7 @@ mod tests {
             auto_reindex_total_ms: 0,
             last_auto_reindex_ms: 0,
             last_auto_reindex_unix: 0,
-            source_id: None,
-            source_kind: None,
-            source_resource: None,
+            ..Default::default()
         };
         for value in [
             index_freshness_json_from(None, 1000, 3600),

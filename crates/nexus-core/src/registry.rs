@@ -3,7 +3,7 @@ use std::path::Path;
 
 /// Tracks which projects have been indexed, so the control API / GUI can
 /// list them by human-readable path without reverse-engineering the hash.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ProjectEntry {
     pub root_path: String,
     pub hash: String,
@@ -30,6 +30,13 @@ pub struct ProjectEntry {
     pub last_auto_reindex_ms: u64,
     #[serde(default)]
     pub last_auto_reindex_unix: u64,
+    /// Auto-reindex attempts that were superseded by a newer change before a
+    /// full index completed (issue #156). A superseded pass rolls back and is
+    /// NOT counted as a success.
+    #[serde(default)]
+    pub auto_reindex_superseded_count: u64,
+    #[serde(default)]
+    pub last_auto_reindex_superseded_unix: u64,
     /// Identity of a human-registered source (`nexus source add`) whose
     /// canonical root is this project. Optional so ordinary repos and
     /// pre-feature registry entries are unaffected; serde defaults keep old
@@ -139,6 +146,17 @@ impl Registry {
             entry.last_auto_reindex_unix = unix_time;
         }
     }
+
+    /// Records a watcher-triggered auto-reindex that was superseded before it
+    /// completed (issue #156). Superseded is neither success nor failure.
+    pub fn record_auto_reindex_superseded(&mut self, hash: &str, duration_ms: u64, unix_time: u64) {
+        if let Some(entry) = self.projects.iter_mut().find(|p| p.hash == hash) {
+            entry.auto_reindex_superseded_count += 1;
+            entry.last_auto_reindex_ms = duration_ms;
+            entry.last_auto_reindex_unix = unix_time;
+            entry.last_auto_reindex_superseded_unix = unix_time;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -158,6 +176,8 @@ mod tests {
             auto_reindex_total_ms: 0,
             last_auto_reindex_ms: 0,
             last_auto_reindex_unix: 0,
+            auto_reindex_superseded_count: 0,
+            last_auto_reindex_superseded_unix: 0,
             source_id: None,
             source_kind: None,
             source_resource: None,
@@ -187,6 +207,22 @@ mod tests {
         let now = 1_000_000;
         let warm_window_secs = 6 * 3600;
         assert!(!entry(now - warm_window_secs - 1).is_warm(now, warm_window_secs));
+    }
+
+    /// Issue #156: a superseded auto-reindex rolls back and must be counted
+    /// on its own, never folded into success or failure counts.
+    #[test]
+    fn superseded_auto_reindex_is_not_counted_as_success_or_failure() {
+        let mut registry = Registry::default();
+        registry.upsert(entry(1_000_000));
+        registry.record_auto_reindex_superseded("abc123", 750, 1_000_100);
+        registry.record_auto_reindex("abc123", 900, 1_000_200, true);
+        let e = &registry.projects[0];
+        assert_eq!(e.auto_reindex_superseded_count, 1);
+        assert_eq!(e.last_auto_reindex_superseded_unix, 1_000_100);
+        assert_eq!(e.auto_reindex_count, 1);
+        assert_eq!(e.auto_reindex_fail_count, 0);
+        assert_eq!(e.last_auto_reindex_unix, 1_000_200);
     }
 
     /// Regression test for issue #32: `save` used to `fs::write` the temp
